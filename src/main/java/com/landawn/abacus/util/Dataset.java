@@ -115,7 +115,8 @@ import com.landawn.abacus.util.stream.Stream;
  * A collection-valued nested property (e.g. {@code devices.id} for a {@code List<Device> devices}) is replaced by a
  * new collection holding the row's element, even when the bean's constructor pre-initialises the field; only
  * {@code toMergedEntities} keeps an existing collection and appends to it. {@code toMergedEntities} compares ID
- * cells as stored, before conversion ({@code Objects.equals}, deeply for arrays): {@code 100}, {@code 100L} and
+ * cells as stored, before conversion. A single raw array ID uses identity equality, while multiple ID columns
+ * form a tuple compared by deep content. For example, {@code 100}, {@code 100L} and
  * {@code "100"} are three different IDs even when the ID property is a {@code Long}.</p>
  *
  * <p><b>Export validity:</b> JSON exports reject non-finite numbers, including nested values. XML exports
@@ -162,19 +163,20 @@ import com.landawn.abacus.util.stream.Stream;
  * Their {@code rightJoin} emits, for each distinct right key in the order it first occurs on the right, one row per
  * matching left row, or one row with {@code null} left columns.</p>
  *
- * <p><b>Key equality:</b> join keys, the key columns of the set operations ({@code union}, {@code intersect},
- * {@code except} and their {@code All} variants) and the keys of {@code groupBy}, {@code rollup}, {@code cube}
- * and {@code pivot} are compared with {@code Objects.equals} semantics, deeply for arrays. A {@code null} key
- * therefore matches a {@code null} key - unlike SQL, where {@code NULL} never equals {@code NULL} - so rows
- * whose join column is {@code null} on both sides do join, and every row with a {@code null} key lands in the
- * same group (with the exception of {@code pivot}: because {@link Sheet} does not permit {@code null} row or
- * column keys, {@code pivot} rejects {@code null} values in either the key column or the pivot column with
- * {@link IllegalArgumentException}). With a {@code keyExtractor}, rows are grouped by the extracted key, but the result's key column(s)
- * hold the original values of each group's first row, not the extracted key. A pivot result retains the first
- * original key for each row/column group. Its returned
- * {@link Sheet} uses standard Java key equality, so access an array-keyed result with those retained
- * key objects (available from its key views), or use {@link Wrapper#of(Object)} keys in the input
- * Dataset when content-based lookup is required on the resulting Sheet.</p>
+ * <p><b>Key equality:</b> joins, set operations, duplicate removal, {@code distinct}, and grouping operations
+ * compare a single key column using ordinary object equality. Two raw arrays match only when they are the same
+ * object. With multiple key columns, the default key is a tuple compared by deep content, including array cells.
+ * Null matches null. A custom extractor's result uses ordinary object equality. For array-content equality,
+ * return {@link Wrapper#of(Object)} around a stable array, such as {@code row -> Wrapper.of(row.copy())}.
+ * The library's {@link Fn#identity()} selects the default column-key behavior, and so does a custom extractor
+ * that returns its disposable row argument or that row's backing array (such as {@code Function.identity()}).
+ * Grouping retains the original column values from each group's first row.</p>
+ *
+ * <p>{@code pivot} groups by the row/column pair as a tuple, then builds the {@link Sheet} axes from each
+ * group's first pair using ordinary object equality. Distinct arrays with equal contents can therefore occupy
+ * separate axis positions across different pairs. Use the result's key views to look up raw array keys, or
+ * supply explicit {@link Wrapper#of(Object)} keys for content-based lookup. A null on either axis causes
+ * {@link IllegalArgumentException}.</p>
  *
  * <p><b>Cursor-relative access:</b> all one-coordinate cell methods operate on the row selected by
  * {@link #moveToRow(int)} and reported by {@link #currentRowIndex()}. This family includes
@@ -268,8 +270,8 @@ import com.landawn.abacus.util.stream.Stream;
  * {@link DisposableObjArray#toList()} to keep the values. The one exception is a grouping/deduplication
  * {@code keyExtractor} ({@code distinctBy}, {@code removeDuplicateRowsBy}, {@code groupBy}, {@code rollup},
  * {@code cube}): one that returns its argument unchanged, such as {@code Function.identity()} or {@code r -> r}, is
- * detected (so is one that returns the backing array), and the key is then the row's selected values compared by
- * content, exactly as with {@link Fn#identity()}.</p>
+ * detected (so is one that returns the backing array), and the row is then keyed by its selected values exactly as
+ * with {@link Fn#identity()}.</p>
  *
  * <p><a id="no-modification-during-calls"><b>No modification during a call:</b></a> a {@code Dataset} (and its
  * default {@link RowDataset} implementation) is not thread-safe, and an instance must not be modified while one of its
@@ -2781,7 +2783,7 @@ public sealed interface Dataset permits RowDataset {
      * Removes duplicate rows from the Dataset based on values in the specified key column.
      * <br>
      * This method identifies rows that have duplicate values in the specified column and removes all but the first occurrence.
-     * Key values use object equality, except that arrays use deep content equality; null keys match other null keys.
+     * Key values use ordinary object equality. Raw arrays match by identity and null matches null.
      * <br>
      * The first row encountered with a particular key value is retained, and subsequent rows with the same key value are removed.
      *
@@ -2812,7 +2814,7 @@ public sealed interface Dataset permits RowDataset {
      * Removes duplicate rows from the Dataset based on the key extracted from the specified column by a custom key extractor function.
      * <br>
      * This method identifies rows that have duplicate values in the specified column, as determined by the provided key extractor function, and removes all but the first occurrence.
-     * Extracted keys use object equality, except that arrays use deep content equality; null keys match other null keys.
+     * Extracted keys use ordinary object equality. Raw arrays match by identity and null matches null.
      * <br>
      * The first row encountered with a particular key value is retained, and subsequent rows with the same key value are removed.
      *
@@ -2845,7 +2847,8 @@ public sealed interface Dataset permits RowDataset {
      * Removes duplicate rows from the Dataset based on values in the specified key columns.
      * <br>
      * This method identifies rows that have duplicate values across the specified columns and removes all but the first occurrence.
-     * Corresponding key values use object equality, except that arrays use deep content equality; null values match other null values.
+     * One key column uses ordinary object equality (raw arrays match by identity). Multiple columns form a tuple
+     * compared by deep content, including array cells. Null matches null.
      * <br>
      * The first row encountered with a particular combination of key values is retained, and subsequent rows with the same combination are removed.
      *
@@ -2876,7 +2879,7 @@ public sealed interface Dataset permits RowDataset {
      * Removes duplicate rows from the Dataset based on the key extracted from the specified columns by a custom key extractor function.
      * <br>
      * This method identifies rows that have duplicate values across the specified columns, as determined by the provided key extractor function, and removes all but the first occurrence.
-     * Extracted keys use object equality, except that arrays use deep content equality; null keys match other null keys.
+     * Extracted keys use ordinary object equality. Raw arrays match by identity and null matches null.
      * <br>
      * The first row encountered with a particular combination of key values is retained, and subsequent rows with the same combination are removed.
      *
@@ -2896,7 +2899,7 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @param keyColumnNames a collection containing the names of the columns to use for identifying duplicates. These should be names that exist in the Dataset.
-     * @param keyExtractor the function to extract the key from a DisposableObjArray of column values. It takes a DisposableObjArray representing the values in the specified columns for a particular row and returns the key used for comparison. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     * @param keyExtractor the function to extract the key from a DisposableObjArray of column values. It takes a DisposableObjArray representing the values in the specified columns for a particular row and returns the key used for comparison. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if keyColumnNames is null or empty, contains duplicate or missing names, or keyExtractor is null
@@ -8366,7 +8369,7 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @param keyColumnNames the names of the columns to group by.
-     * @param keyExtractor the function to generate the key for grouping. It takes a DisposableObjArray containing the selected key-column values and returns a key object. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     * @param keyExtractor the function to generate the key for grouping. It takes a DisposableObjArray containing the selected key-column values and returns a key object. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @return a new Dataset with the grouped data.
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
@@ -8395,7 +8398,7 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @param keyColumnNames the names of the columns to group by.
-     * @param keyExtractor the function to generate the key for grouping. It takes a DisposableObjArray containing the selected key-column values and returns a key object. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     * @param keyExtractor the function to generate the key for grouping. It takes a DisposableObjArray containing the selected key-column values and returns a key object. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnName the name of the column on which the aggregate operation is to be performed.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate operation. Must not be {@code null} or empty. It must be different from all the key column names.
@@ -8429,7 +8432,7 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @param keyColumnNames the names of the columns to group by.
-     * @param keyExtractor the function to generate the key for grouping. It takes a DisposableObjArray containing the selected key-column values and returns a key object. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     * @param keyExtractor the function to generate the key for grouping. It takes a DisposableObjArray containing the selected key-column values and returns a key object. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnNames the names of the columns on which the aggregate operation is to be performed.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate operation. Must not be {@code null} or empty. It must be different from all the key column names.
@@ -8470,7 +8473,7 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @param keyColumnNames the names of the columns to group by.
-     * @param keyExtractor the function to generate the key for grouping. It takes a DisposableObjArray containing the selected key-column values and returns a key object. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     * @param keyExtractor the function to generate the key for grouping. It takes a DisposableObjArray containing the selected key-column values and returns a key object. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnNames the names of the columns on which the aggregate operation is to be performed.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate operation. Must not be {@code null} or empty. It must be different from all the key column names.
@@ -8541,7 +8544,7 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param <T> the type of the elements being grouped after row mapping.
      * @param keyColumnNames the names of the columns to group by. Must not be {@code null} or empty.
-     * @param keyExtractor a function that transforms the key column values before grouping. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     * @param keyExtractor a function that transforms the key column values before grouping. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnNames the names of the columns on which the aggregate operation is to be performed. Must not be {@code null} or empty.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate operation. Must not be {@code null} or empty. It must be different from all the key column names.
@@ -9188,7 +9191,7 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param keyColumnNames the names of the columns on which the rollup operation is to be performed. Must not be {@code null} or empty.
      * @param keyExtractor the function to transform the DisposableObjArray to a custom key for grouping purposes. The array holds only the key columns of the level being computed, in order, so its length varies from level to
-     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @return a Stream of Datasets, each representing a level of the rollup operation, from most detailed to grand total. Arguments are validated when this method is called, before the Stream is returned.
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
@@ -9296,7 +9299,7 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param keyColumnNames the names of the columns on which the rollup operation is to be performed. Must not be {@code null} or empty.
      * @param keyExtractor the function to transform the DisposableObjArray to a custom key for grouping purposes. The array holds only the key columns of the level being computed, in order, so its length varies from level to
-     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnName the name of the column on which the aggregate operation is to be performed.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate
@@ -9416,7 +9419,7 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param keyColumnNames the names of the columns on which the rollup operation is to be performed. Must not be {@code null} or empty.
      * @param keyExtractor the function to transform the DisposableObjArray to a custom key for grouping purposes. The array holds only the key columns of the level being computed, in order, so its length varies from level to
-     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnNames the names of the columns on which the aggregate operation is to be performed. Must not be {@code null} or empty.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate
@@ -9539,7 +9542,7 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param keyColumnNames the names of the columns on which the rollup operation is to be performed. Must not be {@code null} or empty.
      * @param keyExtractor the function to transform the DisposableObjArray to a custom key for grouping purposes. The array holds only the key columns of the level being computed, in order, so its length varies from level to
-     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnNames the names of the columns on which the aggregate operation is to be performed. Must not be {@code null} or empty.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate
@@ -9662,7 +9665,7 @@ public sealed interface Dataset permits RowDataset {
      * @param <T> the type of elements produced by the row mapper function.
      * @param keyColumnNames the names of the columns on which the rollup operation is to be performed. Must not be {@code null} or empty.
      * @param keyExtractor the function to transform the DisposableObjArray to a custom key for grouping. The array holds only the key columns of the level being computed, in order, so its length varies from level to
-     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnNames the names of the columns on which the aggregate operation is to be performed. Must not be {@code null} or empty.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate
@@ -10039,7 +10042,7 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param keyColumnNames the names of the columns on which the cube operation is to be performed.
      * @param keyExtractor the function to transform the DisposableObjArray to a key before the cube operation. The array holds only the key columns of the level being computed, in order, so its length varies from level to
-     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @return a Stream of Datasets, each representing a level of the cube operation. Arguments are validated when this method is called, before the Stream is returned.
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
@@ -10090,7 +10093,7 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param keyColumnNames the names of the columns on which the cube operation is to be performed.
      * @param keyExtractor the function to transform the DisposableObjArray to a key before the cube operation. The array holds only the key columns of the level being computed, in order, so its length varies from level to
-     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnName the name of the column on which the aggregate operation is to be performed.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate
@@ -10151,7 +10154,7 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param keyColumnNames the names of the columns on which the cube operation is to be performed.
      * @param keyExtractor the function to transform the DisposableObjArray to a key before the cube operation. The array holds only the key columns of the level being computed, in order, so its length varies from level to
-     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnNames the names of the columns on which the aggregate operation is to be performed.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate
@@ -10212,7 +10215,7 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param keyColumnNames the names of the columns on which the cube operation is to be performed.
      * @param keyExtractor the function to transform the DisposableObjArray to a key before the cube operation. The array holds only the key columns of the level being computed, in order, so its length varies from level to
-     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnNames the names of the columns on which the aggregate operation is to be performed.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate
@@ -10327,7 +10330,7 @@ public sealed interface Dataset permits RowDataset {
      * @param <T> the type of the object that the row data will be mapped to by the row mapper function.
      * @param keyColumnNames the names of the columns on which the cube operation is to be performed. Must not be {@code null} or empty.
      * @param keyExtractor the function to transform the DisposableObjArray to a custom key for grouping purposes. The array holds only the key columns of the level being computed, in order, so its length varies from level to
-     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     *            level; the extractor must not assume a fixed width (join the values, say, rather than index {@code row.get(1)}). A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnNames the names of the columns on which the aggregate operation is to be performed. Must not be {@code null} or empty.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate
@@ -10355,8 +10358,8 @@ public sealed interface Dataset permits RowDataset {
      * providing a multidimensional analysis.
      * <br>
      * This method returns a Sheet, where each cell represents an aggregation result.
-     * Grouping compares array keys by content and retains the first original key of each group. The returned
-     * Sheet uses standard Java key equality, so raw array keys match by identity. Obtain those retained keys
+     * Grouping compares the row/column pair by deep content, retaining the first pair of each group. The
+     * Sheet deduplicates and looks up each axis by ordinary equality, so raw arrays match by identity. Obtain its keys
      * from {@link Sheet#rowKeySet()} and {@link Sheet#columnKeySet()}, or supply {@link Wrapper#of(Object)}
      * keys in this Dataset when content-based lookup is required on the result.
      * <br>
@@ -10428,8 +10431,8 @@ public sealed interface Dataset permits RowDataset {
      * providing a multidimensional analysis.
      * <br>
      * This method returns a Sheet, where each cell represents an aggregation result.
-     * Grouping compares array keys by content and retains the first original key of each group. The returned
-     * Sheet uses standard Java key equality, so raw array keys match by identity. Obtain those retained keys
+     * Grouping compares the row/column pair by deep content, retaining the first pair of each group. The
+     * Sheet deduplicates and looks up each axis by ordinary equality, so raw arrays match by identity. Obtain its keys
      * from {@link Sheet#rowKeySet()} and {@link Sheet#columnKeySet()}, or supply {@link Wrapper#of(Object)}
      * keys in this Dataset when content-based lookup is required on the result.
      * <br>
@@ -10503,8 +10506,8 @@ public sealed interface Dataset permits RowDataset {
      * providing a multidimensional analysis.
      * <br>
      * This method returns a Sheet, where each cell represents an aggregation result.
-     * Grouping compares array keys by content and retains the first original key of each group. The returned
-     * Sheet uses standard Java key equality, so raw array keys match by identity. Obtain those retained keys
+     * Grouping compares the row/column pair by deep content, retaining the first pair of each group. The
+     * Sheet deduplicates and looks up each axis by ordinary equality, so raw arrays match by identity. Obtain its keys
      * from {@link Sheet#rowKeySet()} and {@link Sheet#columnKeySet()}, or supply {@link Wrapper#of(Object)}
      * keys in this Dataset when content-based lookup is required on the result.
      * <br>
@@ -10998,7 +11001,8 @@ public sealed interface Dataset permits RowDataset {
     /**
      * Returns a new Dataset containing only the distinct rows from the original Dataset.
      * <br>
-     * Corresponding cell values use object equality, except that arrays use deep content equality; null values match other null values.
+     * One key column uses ordinary object equality (raw arrays match by identity). Multiple columns form a tuple
+     * compared by deep content, including array cells. Null matches null.
      * The first row for each distinct combination is retained in encounter order.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11020,7 +11024,7 @@ public sealed interface Dataset permits RowDataset {
     /**
      * Returns a new Dataset containing only the distinct rows based on the specified column from the original Dataset.
      * <br>
-     * Column values use object equality, except that arrays use deep content equality; null values match other null values.
+     * Column values use ordinary object equality. Raw arrays match by identity and null matches null.
      * The first row for each distinct value is retained in encounter order.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11042,7 +11046,7 @@ public sealed interface Dataset permits RowDataset {
     /**
      * Returns a new Dataset containing only the distinct rows based on the specified column from the original Dataset.
      * <br>
-     * Extracted keys use object equality, except that arrays use deep content equality; null keys match other null keys.
+     * Extracted keys use ordinary object equality. Raw arrays match by identity and null matches null.
      * The first row for each distinct key is retained in encounter order.
      * The keyExtractor is applied to each column value before comparing for distinctness.
      *
@@ -11073,7 +11077,8 @@ public sealed interface Dataset permits RowDataset {
     /**
      * Returns a new Dataset containing only the distinct rows based on the specified columns from the original Dataset.
      * <br>
-     * Corresponding selected values use object equality, except that arrays use deep content equality; null values match other null values.
+     * One key column uses ordinary object equality (raw arrays match by identity). Multiple columns form a tuple
+     * compared by deep content, including array cells. Null matches null.
      * The first row for each distinct combination is retained in encounter order.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11096,7 +11101,7 @@ public sealed interface Dataset permits RowDataset {
     /**
      * Returns a new Dataset containing only the distinct rows based on the specified columns from the original Dataset.
      * <br>
-     * Extracted keys use object equality, except that arrays use deep content equality; null keys match other null keys.
+     * Extracted keys use ordinary object equality. Raw arrays match by identity and null matches null.
      * The first row for each distinct key is retained in encounter order.
      * The keyExtractor is applied to the combined values of the specified columns before comparing for distinctness.
      *
@@ -11115,7 +11120,7 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @param columnNames the names of the columns to be used for determining distinctness.
-     * @param keyExtractor a function to process the column values before determining distinctness. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values; see
+     * @param keyExtractor a function to process the column values before determining distinctness. A result that is the argument itself (for example {@code Function.identity()}) keys by the row's selected values, exactly as {@link Fn#identity()} does; see
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @return a new Dataset containing only distinct rows based on the specified columns and keyExtractor function.
      * @throws IllegalArgumentException if a specified column name is null or unknown; {@code columnNames} is null, contains duplicate names, or is
@@ -12354,7 +12359,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns every left row whose key occurs on the right, preserving all left duplicates.
      * <p>Keys are all common column names.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @return an independent Dataset with shallowly shared cell values
@@ -12367,7 +12373,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns every left row whose key occurs on the right, preserving all left duplicates.
      * <p>Keys are explicitly selected by name.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @param keyColumnNames non-null key selection present in both operands; may be empty only when both have no columns
@@ -12382,7 +12389,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns every left row whose key is absent from the right, preserving all left duplicates.
      * <p>Keys are all common column names.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @return an independent Dataset with shallowly shared cell values
@@ -12395,7 +12403,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns every left row whose key is absent from the right, preserving all left duplicates.
      * <p>Keys are explicitly selected by name.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @param keyColumnNames non-null key selection present in both operands; may be empty only when both have no columns
@@ -12411,7 +12420,8 @@ public sealed interface Dataset permits RowDataset {
      * Only the distinct result must fit in {@code Integer.MAX_VALUE} rows; the combined input may be larger.
      * <p>Both operands must have the same column names; column order may differ. Complete rows are compared.
      * Output columns retain left order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @return an independent Dataset with shallowly shared cell values
@@ -12426,7 +12436,8 @@ public sealed interface Dataset permits RowDataset {
      * <p>With requiresSameColumns=true, keys are complete rows matched by column name.
      * With requiresSameColumns=false, differing schemas are accepted; overloads without explicit keys use common columns.
      * Output columns retain left order followed by right-only columns; missing cells are null. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @param requiresSameColumns whether both operands must have identical column-name sets
@@ -12441,7 +12452,8 @@ public sealed interface Dataset permits RowDataset {
      * Only the distinct result must fit in {@code Integer.MAX_VALUE} rows; the combined input may be larger.
      * <p>Keys are explicitly selected by name.
      * Output columns retain left order followed by right-only columns; missing cells are null. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @param keyColumnNames non-null key selection present in both operands; may be empty only when both have no columns
@@ -12457,7 +12469,8 @@ public sealed interface Dataset permits RowDataset {
      * <p>Keys are explicitly selected by name. The schema flag only checks column-name sets;
      * comparison still uses the selected keys. Differing schemas are accepted when the flag is false.
      * Output columns retain left order followed by right-only columns; missing cells are null. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @param keyColumnNames non-null key selection present in both operands; may be empty only when both have no columns
@@ -12498,7 +12511,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns the first left row for each distinct key present on both sides.
      * <p>Both operands must have the same column names; column order may differ. Complete rows are compared.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @return an independent Dataset with shallowly shared cell values
@@ -12512,7 +12526,8 @@ public sealed interface Dataset permits RowDataset {
      * <p>With requiresSameColumns=true, keys are complete rows matched by column name.
      * With requiresSameColumns=false, differing schemas are accepted; overloads without explicit keys use common columns.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @param requiresSameColumns whether both operands must have identical column-name sets
@@ -12526,7 +12541,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns the first left row for each distinct key present on both sides.
      * <p>Keys are explicitly selected by name.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @param keyColumnNames non-null key selection present in both operands; may be empty only when both have no columns
@@ -12541,7 +12557,8 @@ public sealed interface Dataset permits RowDataset {
      * <p>Keys are explicitly selected by name. The schema flag only checks column-name sets;
      * comparison still uses the selected keys. Differing schemas are accepted when the flag is false.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @param keyColumnNames non-null key selection present in both operands; may be empty only when both have no columns
@@ -12557,7 +12574,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns the multiset intersection: each key occurs min(leftCount, rightCount) times.
      * <p>Both operands must have the same column names; column order may differ. Complete rows are compared.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.
      * For left [a,a,a] and right [a], the result is [a]; use semiJoin for membership filtering.</p>
      *
      * @param other the non-null right operand
@@ -12572,7 +12590,8 @@ public sealed interface Dataset permits RowDataset {
      * <p>With requiresSameColumns=true, keys are complete rows matched by column name.
      * With requiresSameColumns=false, differing schemas are accepted; overloads without explicit keys use common columns.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.
      * For left [a,a,a] and right [a], the result is [a]; use semiJoin for membership filtering.</p>
      *
      * @param other the non-null right operand
@@ -12587,7 +12606,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns the multiset intersection: each key occurs min(leftCount, rightCount) times.
      * <p>Keys are explicitly selected by name.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.
      * For left [a,a,a] and right [a], the result is [a]; use semiJoin for membership filtering.</p>
      *
      * @param other the non-null right operand
@@ -12603,7 +12623,8 @@ public sealed interface Dataset permits RowDataset {
      * <p>Keys are explicitly selected by name. The schema flag only checks column-name sets;
      * comparison still uses the selected keys. Differing schemas are accepted when the flag is false.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.
      * For left [a,a,a] and right [a], the result is [a]; use semiJoin for membership filtering.</p>
      *
      * @param other the non-null right operand
@@ -12620,7 +12641,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns the first left row for each distinct key absent from the right side.
      * <p>Both operands must have the same column names; column order may differ. Complete rows are compared.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @return an independent Dataset with shallowly shared cell values
@@ -12634,7 +12656,8 @@ public sealed interface Dataset permits RowDataset {
      * <p>With requiresSameColumns=true, keys are complete rows matched by column name.
      * With requiresSameColumns=false, differing schemas are accepted; overloads without explicit keys use common columns.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @param requiresSameColumns whether both operands must have identical column-name sets
@@ -12648,7 +12671,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns the first left row for each distinct key absent from the right side.
      * <p>Keys are explicitly selected by name.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @param keyColumnNames non-null key selection present in both operands; may be empty only when both have no columns
@@ -12663,7 +12687,8 @@ public sealed interface Dataset permits RowDataset {
      * <p>Keys are explicitly selected by name. The schema flag only checks column-name sets;
      * comparison still uses the selected keys. Differing schemas are accepted when the flag is false.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.</p>
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.</p>
      *
      * @param other the non-null right operand
      * @param keyColumnNames non-null key selection present in both operands; may be empty only when both have no columns
@@ -12679,7 +12704,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns multiset subtraction: each key occurs max(leftCount - rightCount, 0) times.
      * <p>Both operands must have the same column names; column order may differ. Complete rows are compared.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.
      * For left [a,a,a] and right [a], the result is [a,a]; matched occurrences are consumed from the left in order.</p>
      *
      * @param other the non-null right operand
@@ -12694,7 +12720,8 @@ public sealed interface Dataset permits RowDataset {
      * <p>With requiresSameColumns=true, keys are complete rows matched by column name.
      * With requiresSameColumns=false, differing schemas are accepted; overloads without explicit keys use common columns.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.
      * For left [a,a,a] and right [a], the result is [a,a]; matched occurrences are consumed from the left in order.</p>
      *
      * @param other the non-null right operand
@@ -12709,7 +12736,8 @@ public sealed interface Dataset permits RowDataset {
      * Returns multiset subtraction: each key occurs max(leftCount - rightCount, 0) times.
      * <p>Keys are explicitly selected by name.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.
      * For left [a,a,a] and right [a], the result is [a,a]; matched occurrences are consumed from the left in order.</p>
      *
      * @param other the non-null right operand
@@ -12725,7 +12753,8 @@ public sealed interface Dataset permits RowDataset {
      * <p>Keys are explicitly selected by name. The schema flag only checks column-name sets;
      * comparison still uses the selected keys. Differing schemas are accepted when the flag is false.
      * Output retains the left schema and encounter order. Inputs are not mutated.
-     * Keys use Objects.equals semantics, deeply for arrays; null keys match null keys.
+     * A single key column uses ordinary object equality (raw arrays match by identity). Multiple key columns form
+     * a tuple compared by deep content, including array cells. Null keys match null keys.
      * For left [a,a,a] and right [a], the result is [a,a]; matched occurrences are consumed from the left in order.</p>
      *
      * @param other the non-null right operand

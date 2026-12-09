@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -2538,8 +2539,9 @@ public class NTest extends NTestSupport {
         assertFalse(N.removeDuplicates(Collections.unmodifiableList(new ArrayList<>(Arrays.asList("a", "b", "c"))), false));
         // isSorted == true removes only adjacent duplicates, so a non-adjacent repeat is nothing to remove
         assertFalse(N.removeDuplicates(List.of(1, 2, 1), true));
-        // deep array content counts as a duplicate
-        assertThrows(UnsupportedOperationException.class, () -> N.removeDuplicates(List.of(new int[] { 1 }, new int[] { 2 }, new int[] { 1 }), false));
+        final int[] first = { 1 };
+        assertFalse(N.removeDuplicates(List.of(first, new int[] { 2 }, new int[] { 1 }), false));
+        assertThrows(UnsupportedOperationException.class, () -> N.removeDuplicates(List.of(first, new int[] { 2 }, first), false));
 
         // with duplicates the failure still propagates and the list is unchanged
         final List<Integer> withDuplicates = Collections.unmodifiableList(new ArrayList<>(Arrays.asList(1, 2, 1)));
@@ -5744,14 +5746,43 @@ public class NTest extends NTestSupport {
     }
 
     @Test
+    public void testHashKey() {
+        final Object nullKey = N.hashKey(null);
+        assertNotNull(nullKey);
+        assertSame(nullKey, N.hashKey(null));
+
+        final Object value = new Object();
+        assertSame(value, N.hashKey(value));
+
+        final int[] empty = new int[0];
+        assertSame(empty, N.hashKey(empty));
+        assertNotSame(empty, N.hashKey(new int[0]));
+
+        final Object[] nested = { "a", new int[] { 1, 2 }, null };
+        final Wrapper<Object[]> wrapped = Wrapper.of(new Object[] { "a", new int[] { 1, 2 }, null });
+        assertSame(nested, N.hashKey(nested));
+        assertSame(wrapped, N.hashKey(wrapped));
+        final Set<Object> keys = new HashSet<>();
+        assertTrue(keys.add(N.hashKey(nested)));
+        assertTrue(keys.add(wrapped));
+        assertFalse(keys.add(N.hashKey(nested)));
+        assertTrue(keys.add(N.hashKey(new Object[] { "a", new int[] { 1, 2 }, null })));
+    }
+
+    @Test
     public void testWave10_duplicateEqualsFloatSumAndLongAverage128() {
-        // duplicateEquals must not pass private ArrayKey to user equals()
+        // Comparing an array with an ordinary key must not invoke the key's type-specific equals method.
         final Wave10StrictKey key = new Wave10StrictKey(1);
         final int[] arr = { 1 };
         assertFalse(N.duplicateEquals(key, arr));
         assertFalse(N.duplicateEquals(arr, key));
         assertTrue(N.duplicateEquals(arr, arr));
-        assertTrue(N.duplicateEquals(arr, new int[] { 1 }));
+        // distinct array instances never match, as in distinct() (r184 compared their contents here)
+        assertFalse(N.duplicateEquals(arr, new int[] { 1 }));
+        assertFalse(N.duplicateEquals(new Object[] { key }, new Object[] { key }));
+        assertTrue(N.duplicateEquals(key, new Wave10StrictKey(1)));
+        assertTrue(N.duplicateEquals(null, null));
+        assertFalse(N.duplicateEquals(key, null));
 
         // Compensated float sum/sumToDouble/average
         assertEquals(1.0d, N.sumToDouble(new float[] { 1e8f, 1.0f, -1e8f }), 0.0);

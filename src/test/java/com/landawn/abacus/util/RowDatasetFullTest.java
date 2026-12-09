@@ -843,9 +843,9 @@ public class RowDatasetFullTest extends RowDatasetTestSupport {
         assertEquals(a.hashCode(), b.hashCode());
         assertNotEquals(a, c);
 
-        // equals must now agree with distinct(), which has always hashed array cells by content.
+        // Dataset equality compares cells deeply. As a single distinct key, each raw array retains its identity.
         final Dataset dups = Dataset.rows(CommonUtil.asList("k"), new Object[][] { { new int[] { 1 } }, { new int[] { 1 } } });
-        assertEquals(1, dups.distinct().size());
+        assertEquals(2, dups.distinct().size());
 
         // Object arrays too.
         final Dataset o1 = Dataset.rows(CommonUtil.asList("k"), new Object[][] { { new String[] { "x" } } });

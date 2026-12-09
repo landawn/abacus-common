@@ -5543,6 +5543,9 @@ public final class N extends CommonUtil {
      * Duplicate rows are preserved; the result keeps the minimum occurrence count from the two datasets.
      * The result keeps the column set and column order of {@code a}.
      *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Dataset dataset1 = N.newDataset(Arrays.asList("id", "name"),
@@ -5591,6 +5594,9 @@ public final class N extends CommonUtil {
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as they share at least one common column.
      *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Dataset dataset1 = N.newDataset(Arrays.asList("id", "name"),
@@ -5637,6 +5643,9 @@ public final class N extends CommonUtil {
      * Matching uses only the specified {@code keyColumnNames}.
      * Duplicate rows are preserved; the result keeps the minimum occurrence count from the two datasets.
      * The result keeps the column set and column order of {@code a}.
+     *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5688,6 +5697,9 @@ public final class N extends CommonUtil {
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as the specified key columns exist in both.
      *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Dataset dataset1 = N.newDataset(Arrays.asList("id", "name", "department"),
@@ -5733,6 +5745,8 @@ public final class N extends CommonUtil {
 
     /**
      * Removes or retains matching row occurrences after validating the two Dataset schemas.
+     * A single key column uses its cell values directly as multiset keys. A composite key wraps the row
+     * of selected values, giving its array-valued components deep content equality.
      *
      * @throws IllegalArgumentException if {@code a} or {@code b} is {@code null}, {@code keyColumnNames} is
      *         {@code null}, empty, contains duplicate column names, or names a missing column, or {@code requiresSameColumns} is {@code true}
@@ -6398,6 +6412,9 @@ public final class N extends CommonUtil {
      * Duplicate rows are preserved; each match in {@code b} removes one occurrence from {@code a}.
      * The result keeps the column set and column order of {@code a}.
      *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Dataset dataset1 = N.newDataset(Arrays.asList("id", "name", "department"),
@@ -6444,6 +6461,9 @@ public final class N extends CommonUtil {
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as they share at least one common column.
      *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Dataset dataset1 = N.newDataset(Arrays.asList("id", "name", "department"),
@@ -6488,6 +6508,9 @@ public final class N extends CommonUtil {
      * The comparison uses only the specified {@code keyColumnNames}.
      * Duplicate rows are preserved; each match in {@code b} removes one occurrence from {@code a}.
      * The result keeps the column set and column order of {@code a}.
+     *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6536,6 +6559,9 @@ public final class N extends CommonUtil {
      * <br>
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as the specified key columns exist in both.
+     *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7009,6 +7035,9 @@ public final class N extends CommonUtil {
      * The result includes the union of columns from both Datasets, with {@code null} for columns missing
      * in one of the sources.
      *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Dataset dataset1 = N.newDataset(Arrays.asList("id", "name", "department"),
@@ -7058,6 +7087,9 @@ public final class N extends CommonUtil {
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as they share at least one common column.
      *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Dataset dataset1 = N.newDataset(Arrays.asList("id", "name", "department"),
@@ -7105,6 +7137,9 @@ public final class N extends CommonUtil {
      * Duplicate rows are preserved.
      * The result includes the union of columns from both Datasets, with {@code null} for columns missing
      * in one of the sources.
+     *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7157,6 +7192,9 @@ public final class N extends CommonUtil {
      * <br>
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as the specified key columns exist in both.
+     *
+     * <p>With one key column, array values match by reference identity. With multiple key columns,
+     * array values in the composite key match by deep content. Corresponding {@code null} values match in either case.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -15878,7 +15916,7 @@ public final class N extends CommonUtil {
      * N.removeDuplicates((Integer[]) null);               // returns null (the same null input)
      * }</pre>
      *
-     * <p>Array-valued elements are compared by deep content, consistently with {@link #distinct(Object[])}.</p>
+     * <p>Equality follows {@link #distinct(Object[])}. Array-valued elements use reference identity.</p>
      *
      * @param <T> the type of elements in the array
      * @param a the array from which duplicates should be removed.
@@ -15912,8 +15950,8 @@ public final class N extends CommonUtil {
      * // returns {1, 2, 3, 4, 5} - uses faster algorithm for sorted input
      * }</pre>
      *
-     * <p>Array-valued elements are compared by deep content. When {@code isSorted} is {@code true},
-     * elements equal under this rule must be adjacent.</p>
+     * <p>Equality follows {@link #distinct(Object[])}, whatever the {@code isSorted} flag: array-valued elements
+     * use reference identity and {@code null} matches {@code null}.</p>
      *
      * @param <T> the type of elements in the array
      * @param a the array from which duplicates should be removed.
@@ -15948,8 +15986,8 @@ public final class N extends CommonUtil {
      * N.removeDuplicates(a, 0, 8, false);  // throws IndexOutOfBoundsException (toIndex > a.length)
      * }</pre>
      *
-     * <p>Array-valued elements are compared by deep content. When {@code isSorted} is {@code true},
-     * elements equal under this rule must be adjacent within the range.</p>
+     * <p>Equality follows {@link #distinct(Object[])}, whatever the {@code isSorted} flag: array-valued elements
+     * use reference identity and {@code null} matches {@code null}.</p>
      *
      * @param <T> the type of elements in the array
      * @param a the array from which duplicates should be removed.
@@ -15996,7 +16034,8 @@ public final class N extends CommonUtil {
 
     /**
      * Removes duplicate elements from the given collection.
-     * For non-set collections, array-valued elements are compared by deep content.
+     * Equality follows {@link #distinct(Iterable)}: array-valued elements use reference identity and {@code null}
+     * matches {@code null}, whatever the collection's size or type. Sets are left unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -16020,8 +16059,8 @@ public final class N extends CommonUtil {
 
     /**
      * Removes duplicate elements from the given collection.
-     * For non-set collections, array-valued elements are compared by deep content. When {@code isSorted}
-     * is {@code true}, elements equal under this rule must be adjacent. Sets are left unchanged.
+     * Equality follows {@link #distinct(Iterable)}, whatever the collection's size or type and the {@code isSorted}
+     * flag: array-valued elements use reference identity and {@code null} matches {@code null}. Sets are left unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -18929,15 +18968,12 @@ public final class N extends CommonUtil {
      * boolean result2 = N.containsDuplicates(words2);   // returns true
      *
      * Object[] arrays = {new int[] {1}, new int[] {1}};
-     * boolean result3 = N.containsDuplicates(arrays);   // returns true (arrays compared by content)
+     * boolean result3 = N.containsDuplicates(arrays);   // returns false (two different array instances)
      * }</pre>
      *
-     * <p>Elements are compared by {@link #equals(Object, Object)}, except that array-valued elements are compared by
-     * their contents. Every code path uses that same equivalence, whatever the input length or the
-     * {@code isSorted} flag - but the <i>answer</i> does depend on both: {@code isSorted == true} is a promise
-     * about the input, so on an unsorted input only adjacent elements are compared and a non-adjacent
-     * duplicate is missed. (Inputs of 2 or 3 elements are always compared exhaustively, so they can differ
-     * from a longer input holding the same duplicate.)</p>
+     * <p>Elements are compared as {@link #distinct(Object[])} compares them, whatever the input length:
+     * {@code equals()}, so an array-valued element matches only itself. Repeated {@code null} elements count
+     * as duplicates.</p>
      *
      * @param <T> the type of elements in the array
      * @param a the array to be checked for duplicates
@@ -18959,12 +18995,11 @@ public final class N extends CommonUtil {
      * boolean result2 = N.containsDuplicates(unsorted, false);   // returns true
      * }</pre>
      *
-     * <p>Elements are compared by {@link #equals(Object, Object)}, except that array-valued elements are compared by
-     * their contents. Every code path uses that same equivalence, whatever the input length or the
-     * {@code isSorted} flag - but the <i>answer</i> does depend on both: {@code isSorted == true} is a promise
-     * about the input, so on an unsorted input only adjacent elements are compared and a non-adjacent
-     * duplicate is missed. (Inputs of 2 or 3 elements are always compared exhaustively, so they can differ
-     * from a longer input holding the same duplicate.)</p>
+     * <p>Elements are compared as {@link #distinct(Object[])} compares them, whatever the input length or the
+     * {@code isSorted} flag: {@code equals()}, so an array-valued element matches only itself, and repeated
+     * {@code null} elements count as duplicates. {@code isSorted == true} is a promise about the input: only
+     * adjacent pairs are then compared (inputs of two or three elements are always compared exhaustively), so a
+     * non-adjacent duplicate in an unsorted input is missed.</p>
      *
      * @param <T> the type of elements in the array
      * @param a the array to be checked for duplicates
@@ -18981,6 +19016,8 @@ public final class N extends CommonUtil {
 
     /**
      * Checks if the given array has duplicate elements within the specified range.
+     *
+     * <p>Elements are compared as described by {@link #containsDuplicates(Object[], boolean)}.</p>
      *
      * @param a the array to be checked for duplicates
      * @param fromIndex the start index (inclusive) of the range to be checked
@@ -19035,9 +19072,8 @@ public final class N extends CommonUtil {
      * boolean result3 = N.containsDuplicates(set);   // returns false (Sets can't have duplicates)
      * }</pre>
      *
-     * <p>For non-set collections, elements are compared by {@link #equals(Object, Object)}, except that
-     * array-valued elements are compared by their contents. A {@link Set} always returns {@code false},
-     * even when it contains distinct arrays with equal contents.</p>
+     * <p>Elements use {@code hashCode()}/{@code equals()}, so arrays use reference identity. Repeated
+     * {@code null} elements count as duplicates. A {@link Set} always returns {@code false}.</p>
      *
      * @param c the collection to be checked for duplicates
      * @return {@code true} if the collection has duplicates, {@code false} otherwise
@@ -19057,11 +19093,9 @@ public final class N extends CommonUtil {
      * N.containsDuplicates(N.<Integer> emptyList(), false);   // returns false
      * }</pre>
      *
-     * <p>For non-set collections, elements are compared by {@link #equals(Object, Object)}, except that
-     * array-valued elements are compared by their contents. When {@code isSorted} is {@code true},
-     * equal elements must be adjacent: only adjacent pairs are compared, including for collections of
-     * two or three elements. A {@link Set} always returns {@code false}, even when it contains distinct
-     * arrays with equal contents.</p>
+     * <p>Elements use {@code equals()}, whatever the {@code isSorted} flag, so arrays use reference identity.
+     * When {@code isSorted} is {@code true}, only adjacent pairs are compared. Repeated {@code null} elements
+     * compare equal. A {@link Set} always returns {@code false}.</p>
      *
      * @param c the collection to be checked for duplicates
      * @param isSorted a boolean that indicates if the collection is sorted. If {@code true}, the algorithm will be faster
@@ -19167,43 +19201,14 @@ public final class N extends CommonUtil {
     private static final Object NO_PREVIOUS_ELEMENT = new Object();
 
     /**
-     * Converts a value into a key that can safely be put into a {@code HashSet}/{@code HashMap} for
-     * duplicate detection. {@code null} is replaced by a shared sentinel (so it can be stored even in
-     * collections that reject {@code null}), and arrays are wrapped in a private {@link ArrayKey} so that they are
-     * compared by their contents rather than by identity. Any other value is returned unchanged.
+     * Returns a non-null hash key. A {@code null} input maps to a shared sentinel.
+     * Every other input, including an array, is returned by reference.
      *
-     * <p>The array key is private rather than a {@link Wrapper}: an element that already is a {@code Wrapper} of an
-     * array is a different value from the raw array, and must not be reported as its duplicate.</p>
-     *
-     * @param obj the value to convert, may be {@code null}
-     * @return a non-{@code null} key with content-based {@code equals}/{@code hashCode} semantics
+     * @param obj the lookup key, which may be {@code null}
+     * @return {@code obj} if non-null, or the shared null sentinel
      */
     static Object hashKey(final Object obj) {
-        return obj == null ? NULL_SENTINEL : (obj.getClass().isArray() ? new ArrayKey(obj) : obj);
-    }
-
-    /**
-     * Content-based ({@link #deepEquals(Object, Object)}/{@link #deepHashCode(Object)}) key for an array element,
-     * equal only to another {@code ArrayKey}.
-     */
-    private static final class ArrayKey {
-        private final Object array;
-        private final int hash;
-
-        ArrayKey(final Object array) {
-            this.array = array;
-            this.hash = deepHashCode(array);
-        }
-
-        @Override
-        public int hashCode() {
-            return hash;
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj == this || (obj instanceof ArrayKey other && deepEquals(array, other.array));
-        }
+        return obj == null ? NULL_SENTINEL : obj;
     }
 
     /**
@@ -19615,31 +19620,22 @@ public final class N extends CommonUtil {
     }
 
     /**
-     * Tests two values for the equivalence used by the {@code containsDuplicates} family: two {@code null}s are equal,
-     * arrays are compared by their contents, and everything else by {@link #equals(Object, Object)}.
-     *
-     * <p>This is the pairwise form of {@link #hashKey(Object)}. The short-input and sorted scans use it so that they
-     * agree with the {@code HashSet} scan: whether two elements count as duplicates must not depend on how many other
-     * elements the input happens to hold, or on the {@code isSorted} flag.</p>
+     * Compares two values for the pairwise duplicate scans with the same equivalence as {@link #hashKey(Object)}:
+     * two {@code null} values compare equal, an array matches only itself, and other values compare by
+     * {@code equals()}. Neither a {@code null} nor an array is passed to a user-defined {@code equals} method.
      *
      * @param a the first value, may be {@code null}
      * @param b the second value, may be {@code null}
      * @return {@code true} if the two values are duplicates of each other
      */
     static boolean duplicateEquals(final Object a, final Object b) {
+        // r184 left deep array equality here while the hash-based paths switched to identity, so the 2/3-element,
+        // sorted and two-element-removal scans disagreed with distinct() and with longer inputs. One rule now.
         if (a == b) {
             return true;
-        } else if (a == null || b == null) {
+        } else if (a == null || b == null || a.getClass().isArray() || b.getClass().isArray()) {
+            // distinct array instances never match; an array is not handed to a key's type-specific equals method
             return false;
-        }
-
-        // Compare arrays directly so private ArrayKey wrappers are never passed to user equals()
-        // and no ArrayKey allocation or discarded deepHashCode scan occurs.
-        final boolean aIsArray = a.getClass().isArray();
-        final boolean bIsArray = b.getClass().isArray();
-
-        if (aIsArray || bIsArray) {
-            return aIsArray && bIsArray && deepEquals(a, b);
         }
 
         return a.equals(b);
@@ -39507,8 +39503,8 @@ public final class N extends CommonUtil {
     /**
      * Returns a new list containing only unique elements, removing all duplicates (preserves order of first occurrence).
      * <br>
-     * Note: uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed elements are
-     * compared by deep content - two arrays with equal contents count as duplicates.
+     * Uniqueness follows {@code hashCode()}/{@code equals()}. Array-valued elements use reference identity,
+     * and only the first occurrence of {@code null} is retained.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -39534,8 +39530,8 @@ public final class N extends CommonUtil {
     /**
      * Returns a new list containing only unique elements from the specified range, removing all duplicates (preserves order of first occurrence).
      * <br>
-     * Note: uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed elements are
-     * compared by deep content - two arrays with equal contents count as duplicates.
+     * Uniqueness follows {@code hashCode()}/{@code equals()}. Array-valued elements use reference identity,
+     * and only the first occurrence of {@code null} is retained.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -39576,8 +39572,8 @@ public final class N extends CommonUtil {
     /**
      * Returns a new list containing only unique elements from the specified range, removing all duplicates (preserves order of first occurrence).
      * <br>
-     * Note: uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed elements are
-     * compared by deep content - two arrays with equal contents count as duplicates.
+     * Uniqueness follows {@code hashCode()}/{@code equals()}. Array-valued elements use reference identity,
+     * and only the first occurrence of {@code null} is retained.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -39640,8 +39636,8 @@ public final class N extends CommonUtil {
     /**
      * Returns a new list containing only unique elements, removing all duplicates (preserves order of first occurrence).
      * <br>
-     * Note: uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed elements are
-     * compared by deep content - two arrays with equal contents count as duplicates.
+     * Uniqueness follows {@code hashCode()}/{@code equals()}. Array-valued elements use reference identity,
+     * and only the first occurrence of {@code null} is retained.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -39691,8 +39687,8 @@ public final class N extends CommonUtil {
     /**
      * Returns a new list containing only unique elements, removing all duplicates (preserves order of first occurrence).
      * <br>
-     * Note: uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed elements are
-     * compared by deep content - two arrays with equal contents count as duplicates.
+     * Uniqueness follows {@code hashCode()}/{@code equals()}. Array-valued elements use reference identity,
+     * and only the first occurrence of {@code null} is retained.
      *
      * <p>Note: The iterator will be fully consumed by this operation.</p>
      *
@@ -39716,8 +39712,8 @@ public final class N extends CommonUtil {
     /**
      * Returns a new list containing only elements with unique keys extracted by the given function (preserves order of first occurrence).
      * <br>
-     * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
-     * compared by deep content - two key arrays with equal contents count as the same key.
+     * Keys use {@code hashCode()}/{@code equals()}. An array-valued key uses reference identity, and all
+     * {@code null} keys form one group. The first element for each key is retained.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -39747,8 +39743,8 @@ public final class N extends CommonUtil {
     /**
      * Returns a new list containing only elements from the specified range with unique keys extracted by the given function (preserves order of first occurrence).
      * <br>
-     * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
-     * compared by deep content - two key arrays with equal contents count as the same key.
+     * Keys use {@code hashCode()}/{@code equals()}. An array-valued key uses reference identity, and all
+     * {@code null} keys form one group. The first element for each key is retained.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -39792,8 +39788,8 @@ public final class N extends CommonUtil {
     /**
      * Selects the first element for each unique extracted key and adds it to the collection created by the supplier. The supplied collection determines result order and may coalesce elements under its own membership rules.
      * <br>
-     * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
-     * compared by deep content - two key arrays with equal contents count as the same key.
+     * Keys use {@code hashCode()}/{@code equals()}. An array-valued key uses reference identity, and all
+     * {@code null} keys form one group. The first element for each key is retained.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -39836,8 +39832,8 @@ public final class N extends CommonUtil {
     /**
      * Returns a new list containing only elements from the specified range with unique keys extracted by the given function (preserves order of first occurrence).
      * <br>
-     * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
-     * compared by deep content - two key arrays with equal contents count as the same key.
+     * Keys use {@code hashCode()}/{@code equals()}. An array-valued key uses reference identity, and all
+     * {@code null} keys form one group. The first element for each key is retained.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -39904,8 +39900,8 @@ public final class N extends CommonUtil {
     /**
      * Returns a new list containing only elements with unique keys extracted by the given function (preserves order of first occurrence).
      * <br>
-     * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
-     * compared by deep content - two key arrays with equal contents count as the same key.
+     * Keys use {@code hashCode()}/{@code equals()}. An array-valued key uses reference identity, and all
+     * {@code null} keys form one group. The first element for each key is retained.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -39931,8 +39927,8 @@ public final class N extends CommonUtil {
     /**
      * Selects the first element for each unique extracted key and adds it to the collection created by the supplier. The supplied collection determines result order and may coalesce elements under its own membership rules.
      * <br>
-     * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
-     * compared by deep content - two key arrays with equal contents count as the same key.
+     * Keys use {@code hashCode()}/{@code equals()}. An array-valued key uses reference identity, and all
+     * {@code null} keys form one group. The first element for each key is retained.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -39976,8 +39972,8 @@ public final class N extends CommonUtil {
     /**
      * Returns a new list containing only elements with unique keys extracted by the given function (preserves order of first occurrence).
      * <br>
-     * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
-     * compared by deep content - two key arrays with equal contents count as the same key.
+     * Keys use {@code hashCode()}/{@code equals()}. An array-valued key uses reference identity, and all
+     * {@code null} keys form one group. The first element for each key is retained.
      *
      * <p>Note: The iterator will be fully consumed by this operation.</p>
      *
@@ -40005,8 +40001,8 @@ public final class N extends CommonUtil {
     /**
      * Selects the first element for each unique extracted key and adds it to the collection created by the supplier. The supplied collection determines result order and may coalesce elements under its own membership rules.
      * <br>
-     * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
-     * compared by deep content - two key arrays with equal contents count as the same key.
+     * Keys use {@code hashCode()}/{@code equals()}. An array-valued key uses reference identity, and all
+     * {@code null} keys form one group. The first element for each key is retained.
      *
      * <p>Note: The iterator will be fully consumed by this operation.</p>
      *

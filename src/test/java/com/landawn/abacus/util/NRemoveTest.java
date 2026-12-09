@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -23,6 +24,34 @@ import java.util.TreeSet;
 import org.junit.jupiter.api.Test;
 
 public class NRemoveTest extends NTestSupport {
+
+    @Test
+    public void removeDuplicatesArrayValuesInRangesAndCollections() {
+        final Object first = new int[] { 1 };
+        final Object second = new int[] { 1 };
+        final Object[] values = { "outside", first, second, null, null, first };
+        assertEquals(Arrays.asList(first, second, null), Arrays.asList(N.removeDuplicates(values, 1, 5, false)));
+        // the sorted (adjacent-only) scan uses the same identity rule as the unsorted one
+        assertEquals(Arrays.asList(first, second, null), Arrays.asList(N.removeDuplicates(values, 1, 5, true)));
+        assertEquals(Arrays.asList(first, null), Arrays.asList(N.removeDuplicates(new Object[] { first, first, null, null }, true)));
+        assertEquals(List.of(first, second), Arrays.asList(N.removeDuplicates(values, 1, 3, false)));
+
+        // r184: the two-element shortcut compared arrays by content and removed `second`
+        final Collection<Object> pair = new ArrayDeque<>(List.of(first, second));
+        assertFalse(N.removeDuplicates(pair, false));
+        assertEquals(2, pair.size());
+        final Collection<Object> samePair = new ArrayDeque<>(List.of(first, first));
+        assertTrue(N.removeDuplicates(samePair, false));
+        assertSame(first, samePair.iterator().next());
+        assertEquals(1, samePair.size());
+
+        // A multiset iterator cannot remove an element; both fallbacks rebuild with the identity rule.
+        final Multiset<Object> multiset = Multiset.of(first, second);
+        assertFalse(N.removeDuplicates(multiset, false));
+        assertEquals(2, multiset.size());
+        assertFalse(N.removeDuplicates(multiset, true));
+        assertEquals(2, multiset.size());
+    }
 
     @Test
     public void testRemove() {
@@ -308,7 +337,13 @@ public class NRemoveTest extends NTestSupport {
         final Object duplicate = new Object[] { new int[] { 1, 2 }, null };
         final Object last = new Object[] { new int[] { 3 }, null };
         Object[] nested = { first, duplicate, last };
+        // the sorted scan compares array elements by identity, as distinct() does (r184: by deep content)
         Object[] sortedResult = N.removeDuplicates(nested, true);
+        assertEquals(3, sortedResult.length);
+        assertSame(first, sortedResult[0]);
+        assertSame(duplicate, sortedResult[1]);
+        assertSame(last, sortedResult[2]);
+        sortedResult = N.removeDuplicates(new Object[] { first, first, last }, true);
         assertEquals(2, sortedResult.length);
         assertSame(first, sortedResult[0]);
         assertSame(last, sortedResult[1]);
@@ -322,8 +357,12 @@ public class NRemoveTest extends NTestSupport {
         assertTrue(N.removeDuplicates(sortedList, true));
         assertEquals(Arrays.asList(1, 2, 3, 4), sortedList);
         List<Object> pair = new ArrayList<>(Arrays.asList(first, duplicate));
-        assertTrue(N.removeDuplicates(pair, false));
-        assertSame(first, pair.get(0));
+        assertFalse(N.removeDuplicates(pair, false));
+        assertEquals(2, pair.size());
+        List<Object> samePair = new ArrayList<>(Arrays.asList(first, first));
+        assertTrue(N.removeDuplicates(samePair, false));
+        assertSame(first, samePair.get(0));
+        assertEquals(1, samePair.size());
     }
 
     @Test

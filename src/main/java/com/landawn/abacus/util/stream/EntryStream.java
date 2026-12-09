@@ -4587,9 +4587,8 @@ public final class EntryStream<K, V> extends
      * This is useful for removing entries with duplicate keys while preserving the first value
      * associated with each key.
      *
-     * <p>Keys are compared with {@code equals} ({@code null} keys are allowed), except that array keys are compared by
-     * deep content, as in {@link #distinctBy(Function)}; {@link #distinct()} compares whole entries with
-     * {@code Map.Entry#equals}, which compares an array key or value by identity.
+     * <p>Keys use ordinary equality, as in {@link #distinctBy(Function)}. Array keys compare by identity, and
+     * all {@code null} keys belong to one group.
      *
      * <p>This method only runs sequentially, even in parallel streams.
      *
@@ -4636,9 +4635,8 @@ public final class EntryStream<K, V> extends
      * This is useful for removing entries with duplicate values while preserving the first key
      * associated with each value.
      *
-     * <p>Values are compared with {@code equals} ({@code null} values are allowed), except that array values are compared
-     * by deep content, as in {@link #distinctBy(Function)}; {@link #distinct()} compares whole entries with
-     * {@code Map.Entry#equals}, which compares an array key or value by identity.
+     * <p>Values use ordinary equality, as in {@link #distinctBy(Function)}. Array values compare by identity, and
+     * all {@code null} values belong to one group.
      *
      * <p>This method only runs sequentially, even in parallel streams.
      *
@@ -4681,7 +4679,8 @@ public final class EntryStream<K, V> extends
      * Returns a stream consisting of the distinct elements of this stream based on the keys extracted by the specified key extractor function.
      * In a sequential stream, the first occurrence of each extracted key is retained in encounter order.
      * Parallel execution may retain any occurrence of each key and reorder the results.
-     * Array keys are compared by deep content.
+     * Array keys are compared by identity. All {@code null} extracted keys form one group
+     * in both sequential and parallel streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4717,8 +4716,7 @@ public final class EntryStream<K, V> extends
      * determines which entry to keep. This allows for both custom uniqueness definitions and custom
      * duplicate handling.
      *
-     * <p>Extracted keys are compared the way {@link #distinctBy(Function)} compares them: array keys by deep content,
-     * other keys by ordinary equality ({@code equals}). On a parallel stream,
+     * <p>Extracted keys use ordinary equality, as in {@link #distinctBy(Function)}. Array keys compare by identity. On a parallel stream,
      * colliding entries may be accumulated and combined in arbitrary (non-encounter) order, so {@code mergeFunction}
      * should be associative and commutative for deterministic results.
      *

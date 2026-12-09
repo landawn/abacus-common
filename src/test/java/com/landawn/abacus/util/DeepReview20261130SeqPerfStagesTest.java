@@ -526,7 +526,32 @@ public class DeepReview20261130SeqPerfStagesTest extends TestBase {
         assertEquals(0, it.toArray().length);
         assertEquals(Collections.emptyList(), it.toList());
         assertEquals(0, src.nextCalls.get());
-    } 
+    }
+
+    /**
+     * The bulk paths build the result list at its final size; the inherited loop grew an ArrayList from 10 slots (1025
+     * elements end in 1234 slots). The capacity shows which path was taken.
+     */
+    @Test
+    public void testP6P7_bulkToListIsSizedExactly() throws Exception {
+        final int n = 1025;
+        final Integer[] a = array(n);
+        final List<Function<Seq<Integer, RuntimeException>, Seq<Integer, RuntimeException>>> stages = List.of(s -> s.ifEmpty(() -> {
+        }), s -> s.appendIfEmpty(Arrays.asList(-1)), s -> s.appendIfEmpty(() -> Seq.of(-1)), s -> s.skip(1), Seq::reversed, s -> s.rotated(3),
+                s -> s.rotated(-1000), s -> s.sorted().top(n), s -> s.top(n));
+
+        for (int i = 0; i < stages.size(); i++) {
+            final List<Integer> l = stages.get(i).apply(Seq.of(a)).toList();
+            assertEquals(i == 3 ? n - 1 : n, l.size(), "stage " + i);
+            assertEquals(l.size(), capacity(l), "stage " + i);
+        }
+    }
+
+    private static int capacity(final List<?> list) throws Exception {
+        final java.lang.reflect.Field f = ArrayList.class.getDeclaredField("elementData");
+        f.setAccessible(true);
+        return ((Object[]) f.get(list)).length;
+    }
 
     private static long allocated() {
         return ((com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean()).getCurrentThreadAllocatedBytes();

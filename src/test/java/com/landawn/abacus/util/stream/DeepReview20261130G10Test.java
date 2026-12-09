@@ -198,23 +198,21 @@ public class DeepReview20261130G10Test extends TestBase {
     }
 
     // ------------------------------------------------------------------------------------------------------------
-    // Javadoc: distinctByKey()/distinctByValue() compare arrays by deep content and accept nulls; distinct() and
-    // distinctBy(Function, BinaryOperator) compare arrays by identity.
+    // Entry projections compare array references by identity and accept null keys and values.
     // ------------------------------------------------------------------------------------------------------------
 
     @Test
-    public void test_distinctByKeyAndValue_compareArraysByDeepContentAndAcceptNull() {
+    public void test_distinctByKeyAndValue_compareArraysByIdentityAndAcceptNull() {
         final Object[] first = { new int[] { 1 }, "x" };
         final Object[] second = { new int[] { 1 }, "x" };
 
-        assertEquals(1, EntryStream.of(first, "a", second, "b").distinctByKey().count());
+        assertEquals(2, EntryStream.of(first, "a", second, "b", first, "c").distinctByKey().count());
         assertEquals("a", EntryStream.of(first, "a", second, "b").distinctByKey().values().first().get());
-        assertEquals(1, EntryStream.of("a", first, "b", second).distinctByValue().count());
-        assertEquals(1, EntryStream.of(first, "a", second, "b").distinctBy(Map.Entry::getKey).count());
+        assertEquals(2, EntryStream.of("a", first, "b", second, "c", first).distinctByValue().count());
+        assertEquals(2, EntryStream.of(first, "a", second, "b", first, "c").distinctBy(Map.Entry::getKey).count());
 
         assertEquals(2, EntryStream.of(first, "a", second, "a").distinct().count());
-        // Round 2 (owner decision): the merge overload compares array keys by content too (identity before: 2).
-        assertEquals(1, EntryStream.of(first, "a", second, "b").distinctBy(Map.Entry::getKey, (a, b) -> a).count());
+        assertEquals(2, EntryStream.of(first, "a", second, "b", first, "c").distinctBy(Map.Entry::getKey, (a, b) -> a).count());
 
         assertEquals("[null=1, a=3]", EntryStream.of((String) null, 1, null, 2, "a", 3).distinctByKey().toList().toString());
         assertEquals("[a=null]", EntryStream.of("a", (Integer) null, "b", null).distinctByValue().toList().toString());

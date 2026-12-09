@@ -9311,11 +9311,9 @@ public final class RowDataset implements Dataset, Cloneable {
         return new RowDataset(newColumnNameList, newColumnList, null, true);
     }
 
-    /** Retains the first original key for each deep-equality pivot group, in encounter order. */
+    /** Retains the first key on this axis under ordinary object equality, in group encounter order. */
     private static <K> Set<K> pivotKeys(final Collection<K> keys) {
-        // Dataset groups arrays by content, while the resulting Sheet uses standard key equality.
-        // Deduplicate before constructing the Sheet so separate groups sharing an axis value do not
-        // create duplicate axes or leave empty rows/columns. Expose each group's original key object.
+        // Each grouped pair contributes one original key to each axis. Sheet axes use ordinary equality.
         final Map<Object, K> representatives = new LinkedHashMap<>();
         for (final K key : keys) {
             representatives.putIfAbsent(hashKey(key), key);
@@ -15525,11 +15523,7 @@ public final class RowDataset implements Dataset, Cloneable {
         int h = 17;
         h = (h * 31) + _columnNameList.hashCode();
 
-        // Deep hash of the cell values, mirroring List.hashCode()'s algorithm but calling N.deepHashCode on
-        // each cell. Arrays inherit identity hashCode, so a plain _columnList.hashCode() gave two datasets
-        // built from equal array cells different hashes - while distinct()/groupBy()/the set operations,
-        // which route cell values through hashKey(Object), already treated those cells as equal. For a cell
-        // that is not an array N.deepHashCode is exactly Objects.hashCode, so nothing else changes.
+        // Mirror List.hashCode() at each level, using the same deep cell semantics as equals.
         int columnsHash = 1;
 
         for (final List<Object> column : _columnList) {
@@ -15550,8 +15544,7 @@ public final class RowDataset implements Dataset, Cloneable {
      *
      * <p>Two {@code RowDataset} instances are equal when they have the same row count, the same ordered
      * column names, and equal column values (element-wise). Cell values are compared <i>deeply</i>, so
-     * two datasets whose corresponding cells hold distinct but equal-by-content arrays are equal - which
-     * is what makes {@code equals} agree with {@link #distinct()} and the set operations. Properties and
+     * two datasets whose corresponding cells hold distinct but equal-by-content arrays are equal. Properties and
      * frozen state are not considered. {@link Sheet#equals(Object)} deliberately differs: it compares cells
      * with plain {@code equals}, so array cells there are matched by identity.</p>
      *
@@ -15576,9 +15569,10 @@ public final class RowDataset implements Dataset, Cloneable {
             return false;
         }
 
-        // Cell-wise N.deepEquals rather than _columnList.equals(other._columnList): see hashCode() - array
-        // cells must compare by content so that equals() agrees with distinct()/union()/groupBy(). Iterators
-        // rather than indexes because a column may be any List the caller supplied.
+        // Cell-wise N.deepEquals rather than _columnList.equals(other._columnList): see hashCode() - two datasets
+        // whose cells hold distinct arrays with equal contents are equal. (A single key column of distinct()/union()/
+        // groupBy() compares raw arrays by identity, so equals() and those operations do not share one rule.)
+        // Iterators rather than indexes because a column may be any List the caller supplied.
         final Iterator<List<Object>> columns = _columnList.iterator();
         final Iterator<List<Object>> otherColumns = other._columnList.iterator();
 
@@ -15780,11 +15774,10 @@ public final class RowDataset implements Dataset, Cloneable {
     }
 
     /**
-     * Returns a hash-key representative for the given object suitable for use as a map key,
-     * handling arrays (which do not override {@code equals}/{@code hashCode}) by wrapping them for value-based comparison.
+     * Returns the lookup key used by {@link N#hashKey(Object)}. Raw arrays retain their reference identity.
      *
-     * @param obj the object to wrap as a hash key; may be {@code null}
-     * @return a hash-key object for {@code obj}
+     * @param obj the lookup key, which may be {@code null}
+     * @return {@code obj} if non-null, or the shared null sentinel
      */
     static Object hashKey(final Object obj) {
         return N.hashKey(obj);
@@ -15832,9 +15825,8 @@ public final class RowDataset implements Dataset, Cloneable {
      * Returns the hash key for the result of a row {@code keyExtractor} that was applied to the reused
      * {@code disposableArray} wrapping {@code row}. An extractor that returns its argument (the JDK's
      * {@code Function.identity()}, {@code r -> r}) or the backing array itself would otherwise make every row
-     * the same key object - {@code DisposableObjArray} has identity equality and its contents are overwritten for
-     * the next row - so every row collapsed into one group, and {@code removeDuplicateRowsBy} deleted all but the
-     * first row. Such a result is snapshotted instead and compared by content, exactly as {@link Fn#identity()} is.
+     * the same key object across invocations. Such a result is keyed exactly as {@link Fn#identity()} keys the
+     * row: one selected value by itself (an array by identity), several by a snapshot tuple compared by content.
      *
      * @param key the key extractor's result
      * @param disposableArray the reused argument the extractor was applied to
@@ -15842,7 +15834,14 @@ public final class RowDataset implements Dataset, Cloneable {
      * @return the key to store in a hash-based set or map
      */
     private static Object extractedRowKey(final Object key, final DisposableObjArray disposableArray, final Object[] row) {
-        return hashKey(key == disposableArray || key == row ? row.clone() : key);
+        if (key == disposableArray || key == row) {
+            // r184 snapshotted the row into a fresh array compared by identity, so every row became its own group
+            // (distinctBy/groupBy(keys, Function.identity()) kept every row) while Fn.identity() grouped by the
+            // selected values. Key it the way Fn.identity() does instead.
+            return row.length == 1 ? hashKey(row[0]) : Wrapper.of(row.clone());
+        }
+
+        return hashKey(key);
     }
 
     /**

@@ -128,11 +128,9 @@ public class StreamReview20260924Test extends TestBase {
         // distinctBy: a key that occurs three times survives with its last element, in that position.
         assertEquals(List.of("b1", "a3"), Stream.of("a1", "b1", "a2", "a3").distinctBy(s -> s.charAt(0), (x, y) -> null).toList());
 
-        // deep review 2026-11-30 (round 2, owner decision): the merge overloads compare arrays by content, as
-        // distinct() does (they kept identity equality before, and this assertion expected 2).
         final int[] a1 = { 1 };
         final int[] a2 = { 1 };
-        assertEquals(1, Stream.of(a1, a2).distinct((x, y) -> x).count());
+        assertEquals(2, Stream.of(a1, a2, a1).distinct((x, y) -> x).count());
     }
 
     @Test

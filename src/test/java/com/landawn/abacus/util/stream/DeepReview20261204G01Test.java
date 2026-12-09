@@ -71,8 +71,8 @@ public class DeepReview20261204G01Test extends TestBase {
         // with (x, y) -> null a key that occurs twice disappears, one that occurs three times survives with its last element
         assertEquals(Arrays.asList("b1"), Stream.of("a1", "b1", "a2").distinctBy(s -> s.charAt(0), (x, y) -> null).toList());
         assertEquals(Arrays.asList("b1", "a3"), Stream.of("a1", "b1", "a2", "a3").distinctBy(s -> s.charAt(0), (x, y) -> null).toList());
-        // array keys compare by content
-        assertEquals(Arrays.asList("[1]", "[2]"),
+        // Equal contents in separate arrays retain both groups.
+        assertEquals(Arrays.asList("[1]", "[1]", "[2]"),
                 Stream.of(new int[] { 1 }, new int[] { 1 }, new int[] { 2 }).distinctBy(a -> a, (x, y) -> x).map(Arrays::toString).toList());
     }
 

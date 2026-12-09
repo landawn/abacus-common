@@ -211,7 +211,9 @@ class PerformanceFoundationRegressionTest extends TestBase {
         assertTrue(N.containsDuplicates(new long[100000]));
         assertTrue(N.containsDuplicates(new float[] { Float.NaN, 1, 2, Float.intBitsToFloat(0x7fc00001) }));
         assertFalse(N.containsDuplicates(new double[] { -0.0, 0.0, 1, 2 }));
-        assertTrue(N.containsDuplicates(new Object[] { new int[] { 1 }, 2, 3, new int[] { 1 } }));
+        final int[] arrayKey = { 1 };
+        assertFalse(N.containsDuplicates(new Object[] { arrayKey, 2, 3, new int[] { 1 } }));
+        assertTrue(N.containsDuplicates(new Object[] { arrayKey, 2, 3, arrayKey }));
         assertTrue(N.containsDuplicates(Arrays.asList(null, 1, 2, null)));
         final String[] repeated = new String[10000];
         Arrays.fill(repeated, "same");

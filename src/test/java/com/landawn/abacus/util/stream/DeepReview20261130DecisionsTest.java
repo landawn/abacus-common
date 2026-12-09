@@ -17,9 +17,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.stream.Collector;
 
 import org.junit.jupiter.api.Test;
@@ -42,36 +44,36 @@ public class DeepReview20261130DecisionsTest extends TestBase {
     }
 
     // ----------------------------------------------------------------------------------------------------------------
-    // Decision 2: distinct(mergeFunction) / distinctBy(keyMapper, mergeFunction) compare array keys by content.
+    // The merging distinct operations group arrays by reference.
 
     @Test
-    public void testDistinctMergeComparesArrayElementsByContent() {
+    public void testDistinctMergeComparesArrayElementsByIdentity() {
         final int[] a1 = { 1, 2 };
         final int[] a2 = { 1, 2 };
         final int[] b = { 3 };
 
-        final List<int[]> result = Stream.of(a1, b, a2).distinct((x, y) -> x).toList();
+        final List<int[]> result = Stream.of(a1, b, a2, a1).distinct((x, y) -> x).toList();
 
-        assertEquals(2, result.size());
+        assertEquals(3, result.size());
         assertSame(a1, result.get(0));
         assertSame(b, result.get(1));
+        assertSame(a2, result.get(2));
 
-        // The merge function sees both equal arrays; a null result removes the group, as for other elements.
-        assertEquals(1, Stream.of(a1, b, a2).distinct((x, y) -> null).count());
-        // Deep contents, as distinct() compares them.
-        assertEquals(1, Stream.of(new int[][] { { 1 }, { 2 } }, new int[][] { { 1 }, { 2 } }).distinct((x, y) -> y).count());
+        // Only the repeated reference invokes the merger. A null result removes that group.
+        assertEquals(2, Stream.of(a1, b, a2, a1).distinct((x, y) -> null).count());
+        assertEquals(2, Stream.of(new int[][] { { 1 }, { 2 } }, new int[][] { { 1 }, { 2 } }).distinct((x, y) -> y).count());
         assertEquals(Stream.of(a1, b, a2).distinct().count(), Stream.of(a1, b, a2).distinct((x, y) -> x).count());
     }
 
     @Test
-    public void testDistinctByMergeComparesArrayKeysByContent() {
+    public void testDistinctByMergeComparesArrayKeysByIdentity() {
         final List<String> merged = Stream.of("a1", "b1", "a2", "a3").distinctBy(s -> new char[] { s.charAt(0) }, (x, y) -> x + y).toList();
 
-        assertEquals(Arrays.asList("a1a2a3", "b1"), merged);
+        assertEquals(Arrays.asList("a1", "b1", "a2", "a3"), merged);
 
         final List<String> byObjectArray = Stream.of("a1", "b1", "a2").distinctBy(s -> new Object[] { s.substring(0, 1), 7 }, (x, y) -> y).toList();
 
-        assertEquals(Arrays.asList("a2", "b1"), byObjectArray);
+        assertEquals(Arrays.asList("a1", "b1", "a2"), byObjectArray);
     }
 
     @Test
@@ -82,14 +84,48 @@ public class DeepReview20261130DecisionsTest extends TestBase {
     }
 
     @Test
-    public void testDistinctByMergeComparesArrayKeysByContentOnAParallelStream() {
+    public void testNullKeysInSequentialAndParallelDistinctOperations() {
+        final String[] values = { null, "x", null };
+        final Function<String, String> nullableKey = s -> "x".equals(s) ? "x" : null;
+        assertEquals(Arrays.asList(null, "x"), Stream.of(values).distinctBy(nullableKey).toList());
+        assertEquals(2, Stream.of(values).parallel(2).distinct().count());
+        assertEquals(2, Stream.of(Arrays.asList(values).iterator()).parallel(2).distinct().count());
+        assertEquals(1, Stream.of("x", "y").parallel(2).distinctBy(s -> null, (x, y) -> x).count());
+        assertEquals(2, Stream.of(values).parallel(2).distinctBy(s -> s == null ? "" : s).count());
+
+        final List<String> byArrayKey = Stream.of(values).parallel(2).distinctBy(nullableKey).toList();
+        assertEquals(2, byArrayKey.size());
+        assertTrue(byArrayKey.contains(null));
+        assertTrue(byArrayKey.contains("x"));
+        assertEquals(2, Stream.of(Arrays.asList(values).iterator()).parallel(2).distinctBy(nullableKey).count());
+    }
+
+    @Test
+    public void testNullKeysInEntryStreamDistinctOperations() {
+        assertEquals(2, EntryStream.of((String) null, 1, "x", 2, null, 3).distinctBy(Map.Entry::getKey).count());
+        assertEquals(2, EntryStream.of((String) null, 1, "x", 2, null, 3).parallel(2).distinctByKey().count());
+        assertEquals(2, EntryStream.of("x", (Integer) null, "y", 2, "z", null).parallel(2).distinctByValue().count());
+        assertEquals(2, EntryStream.of((String) null, 1, "x", 2, null, 3).parallel(2).distinctBy(Map.Entry::getKey, (x, y) -> x).count());
+
+        final List<Map.Entry<String, Integer>> entries = Arrays.asList(null, Map.entry("x", 1), null);
+        assertEquals(2, EntryStream.of(entries).parallel(2).distinct().count());
+        final List<String> keys = EntryStream.of((String) null, 1, "x", 2, null, 3).parallel(2).distinctBy(Map.Entry::getKey).keys().toList();
+        assertEquals(2, keys.size());
+        assertTrue(keys.contains(null));
+        assertTrue(keys.contains("x"));
+    }
+
+    @Test
+    public void testDistinctByMergeComparesArrayKeysByIdentityOnAParallelStream() {
         final List<Integer> source = new ArrayList<>();
 
         for (int i = 0; i < 2_000; i++) {
             source.add(i);
         }
 
-        final List<Integer> sums = Stream.of(source).parallel(4).distinctBy(i -> new int[] { i % 10 }, Integer::sum).sequential().sorted().toList();
+        // The keys have identical contents. Reusing each reference groups just its own bucket.
+        final int[][] keys = new int[10][1];
+        final List<Integer> sums = Stream.of(source).parallel(4).distinctBy(i -> keys[i % keys.length], Integer::sum).sequential().sorted().toList();
 
         final List<Integer> expected = new ArrayList<>();
 

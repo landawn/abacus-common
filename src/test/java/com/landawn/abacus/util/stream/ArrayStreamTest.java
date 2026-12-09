@@ -1997,20 +1997,21 @@ public class ArrayStreamTest extends TestBase {
     }
 
     @Test
-    public void testDistinctTreatsArraysWithEqualContentsAsDuplicates() {
+    public void testDistinctRetainsArraysWithEqualContentsAndDropsRepeatedReferences() {
         final int[] first = { 1, 2 };
         final int[] sameContents = { 1, 2 };
         final int[] other = { 3 };
 
         final List<int[]> result = Stream.of(new int[][] { first, sameContents, other, first }).distinct().toList();
 
-        assertEquals(2, result.size());
+        assertEquals(3, result.size());
         assertSame(first, result.get(0));
-        assertSame(other, result.get(1));
+        assertSame(sameContents, result.get(1));
+        assertSame(other, result.get(2));
 
         final Object[] nestedA = { new String[] { "x" }, 1 };
         final Object[] nestedB = { new String[] { "x" }, 1 };
-        assertEquals(1, Stream.of(new Object[][] { nestedA, nestedB }).distinct().count());
+        assertEquals(2, Stream.of(new Object[][] { nestedA, nestedB, nestedA }).distinct().count());
     }
 
     // ---- perf review 2026-09-26 G112 begin ----

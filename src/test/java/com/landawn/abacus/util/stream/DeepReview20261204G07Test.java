@@ -184,8 +184,7 @@ public class DeepReview20261204G07Test extends TestBase {
         assertEquals(Arrays.asList(2, 3, 4), Stream.of(1, 2, 3).collect(Collectors.mapping(x -> (Integer) x + 1, identity)));
     }
 
-    // G07-3 (Javadoc): distinctByToList / distinctByToCollection compare keys with equals(): two equal arrays are two
-    // keys (identity), unlike Stream.distinctBy, which compares array keys by content.
+    // Both the collectors and Stream.distinctBy group array keys by reference.
     @Test
     public void testDistinctByCollectors_arrayKeysByIdentity() {
         final int[] k1 = { 1, 2 };
@@ -196,8 +195,7 @@ public class DeepReview20261204G07Test extends TestBase {
         assertEquals(Arrays.asList("x1", "y1"), Stream.of("x1", "y1", "x2", "y2").collect(Collectors.distinctByToCollection(keyMapper, LinkedList::new)));
         assertEquals(Integer.valueOf(2), Stream.of("x1", "y1", "x2", "y2").collect(Collectors.distinctByToCounting(keyMapper)));
 
-        // Stream.distinctBy compares the same keys by content
-        assertEquals(Arrays.asList("x1"), Stream.of("x1", "y1", "x2", "y2").distinctBy(keyMapper).toList());
+        assertEquals(Arrays.asList("x1", "y1"), Stream.of("x1", "y1", "x2", "y2").distinctBy(keyMapper).toList());
     }
 
     // G07-4 (Javadoc, mirrors g08's maxOrElse*): the natural-order minOrElse(T) / minOrElseGet(Supplier) / minOrElseThrow()

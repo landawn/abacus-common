@@ -103,7 +103,6 @@ import com.landawn.abacus.util.Suppliers;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple3;
-import com.landawn.abacus.util.Wrapper;
 import com.landawn.abacus.util.cs;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.function.TriFunction;
@@ -3730,8 +3729,9 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
     }
 
+    /** Returns the original non-null key, including array references, or the stream's shared sentinel for {@code null}. */
     static Object hashKey(final Object obj) {
-        return obj == null ? NONE : (obj.getClass().isArray() ? Wrapper.of(obj) : obj);
+        return obj == null ? NONE : obj;
     }
 
     static <T> T[] toArray(final Collection<T> c) {

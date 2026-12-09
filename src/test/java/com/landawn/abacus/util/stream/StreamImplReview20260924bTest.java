@@ -486,19 +486,19 @@ public class StreamImplReview20260924bTest extends TestBase {
     }
 
     // ---------------------------------------------------------------------------------------------------------
-    // C-115 Stream.containsDuplicates(): array elements compare by content, like distinct().
+    // C-115 Stream.containsDuplicates(): array elements compare by identity, like distinct().
     // ---------------------------------------------------------------------------------------------------------
 
     @Test
-    public void testC115_containsDuplicatesComparesArraysByContent() {
+    public void testC115_containsDuplicatesComparesArraysByIdentity() {
         final int[] a1 = { 1 };
         final int[] a2 = { 1 };
-        assertTrue(Stream.of(a1, a2).containsDuplicates()); // c1final: false (identity)
-        assertTrue(Stream.of(Arrays.asList(a1, a2).iterator()).containsDuplicates());
-        assertTrue(Stream.of(a1, a2).parallel(2).containsDuplicates());
-        assertEquals(1, Stream.of(a1, a2).distinct().count());
+        assertFalse(Stream.of(a1, a2).containsDuplicates());
+        assertFalse(Stream.of(Arrays.asList(a1, a2).iterator()).containsDuplicates());
+        assertFalse(Stream.of(a1, a2).parallel(2).containsDuplicates());
+        assertEquals(2, Stream.of(a1, a2).distinct().count());
 
-        assertTrue(Stream.<Object> of(new String[] { "é", null }, new String[] { "é", null }).containsDuplicates());
+        assertFalse(Stream.<Object> of(new String[] { "é", null }, new String[] { "é", null }).containsDuplicates());
         assertFalse(Stream.of(new int[] { 1 }, new int[] { 2 }).containsDuplicates());
         assertFalse(Stream.of(new long[] { 1 }, new int[] { 1 }).containsDuplicates());
         assertTrue(Stream.of(a1, a1).containsDuplicates());

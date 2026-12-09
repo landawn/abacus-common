@@ -245,9 +245,7 @@ public class SeqReviewTest extends SeqTestSupport {
 
     @Test
     public void reviewFixes20260906_containsAllUsesOneEqualityRule() throws Exception {
-        // Membership used equals/hashCode (identity for arrays) while the match count used distinct(), which
-        // normalises an array through Wrapper (content). Two content-equal arrays therefore collapsed in the
-        // count and a sequence that literally contained both answered false.
+        // Each requested array instance must be present, even when two instances have the same contents.
         final int[] a1 = { 1 };
         final int[] a2 = { 1 };
 
@@ -309,7 +307,6 @@ public class SeqReviewTest extends SeqTestSupport {
 
     @Test
     public void testReview_distinctWithNullElements() throws Exception {
-        // distinct uses hashKey() which maps null to a sentinel, so multiple nulls collapse to one.
         List<Integer> result = Seq.of(1, null, 2, null, 1, 3).distinct().toList();
         assertEquals(4, result.size());
         assertTrue(result.contains(null));

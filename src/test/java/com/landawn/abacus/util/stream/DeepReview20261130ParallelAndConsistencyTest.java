@@ -495,8 +495,8 @@ public class DeepReview20261130ParallelAndConsistencyTest extends TestBase {
             }
         }
 
-        // array keys compare by content, as before
-        assertEquals(Arrays.asList("a", "c"), Stream.of("a", "b", "c").distinctBy(s -> s.equals("c") ? new int[] { 2 } : new int[] { 1 }).toList());
+        // Each mapper invocation creates a distinct array.
+        assertEquals(Arrays.asList("a", "b", "c"), Stream.of("a", "b", "c").distinctBy(s -> s.equals("c") ? new int[] { 2 } : new int[] { 1 }).toList());
         // skip/limit and the sorted state of the array stream are kept
         assertEquals(Arrays.asList(2, 3), Stream.of(1, 1, 2, 3, 3, 4).distinctBy(i -> i).skip(1).limit(2).toList());
     }

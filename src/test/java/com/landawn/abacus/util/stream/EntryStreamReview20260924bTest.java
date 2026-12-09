@@ -222,16 +222,14 @@ public class EntryStreamReview20260924bTest extends TestBase {
     // ------------------------------------------------------------------ C-093
 
     @Test
-    public void testDistinctByMergeComparesArrayKeysByContentLikeOneArgDistinctBy() {
-        // deep review 2026-11-30 (round 2, owner decision): the merge overload compares array keys by content, as the
-        // one-argument distinctBy does (it used identity before, and the two merge assertions expected 2).
+    public void testDistinctByMergeComparesArrayKeysByIdentityLikeOneArgDistinctBy() {
         final int[] k1 = { 1 };
         final int[] k2 = { 1 };
         final Function<Map.Entry<String, Integer>, int[]> keyMapper = e -> e.getKey().equals("x") ? k1 : k2;
 
-        assertEquals(1, EntryStream.of("x", 1, "y", 2).distinctBy(keyMapper).count());
-        assertEquals(1, EntryStream.of("x", 1, "y", 2).distinctBy(keyMapper, (a, b) -> a).count());
-        assertEquals(1, EntryStream.of("x", 1, "y", 2).parallel(2).distinctBy(keyMapper, (a, b) -> a).count());
+        assertEquals(2, EntryStream.of("x", 1, "y", 2).distinctBy(keyMapper).count());
+        assertEquals(2, EntryStream.of("x", 1, "y", 2).distinctBy(keyMapper, (a, b) -> a).count());
+        assertEquals(2, EntryStream.of("x", 1, "y", 2).parallel(2).distinctBy(keyMapper, (a, b) -> a).count());
         assertEquals(1, EntryStream.of("x", 1, "y", 2).distinctBy(e -> k1, (a, b) -> a).count());
     }
 

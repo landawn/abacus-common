@@ -3991,7 +3991,7 @@ class IteratorStream<T> extends AbstractStream<T> {
     /**
      * Returns a stream consisting of the distinct elements of this stream, preserving encounter order.
      * Equality and hashing, rather than ordering equivalence, determine whether elements are duplicates.
-     * Array elements use deep content equality and hashing.
+     * Array elements are compared by identity.
      * This remains true for naturally sorted streams because a type's natural ordering is not required
      * to be consistent with {@link Object#equals(Object)}.
      *

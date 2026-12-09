@@ -6565,10 +6565,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
     /**
      * Returns a sequence consisting of the distinct elements of this sequence.
-     * Uniqueness is decided by {@code equals}/{@code hashCode}, except that array elements are compared by
-     * <i>content</i> rather than by identity (via {@link Wrapper#of(Object)}, i.e. {@link N#deepEquals(Object, Object)}),
-     * and {@code null} counts as a value of its own. Note that {@link #containsAll(Collection)} and
-     * {@link #containsAny(Collection)} do <i>not</i> share this rule: they compare arrays by identity.
+     * Elements are compared using their {@code equals} and {@code hashCode} methods. Arrays use reference
+     * identity, and the first {@code null} is retained.
      * This is an intermediate operation that does not consume the sequence.
      *
      * <p>The order of elements is preserved, with the first occurrence of each distinct element retained.</p>
@@ -6700,9 +6698,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p>This is an intermediate operation that triggers terminal evaluation. The upstream is traversed in full
      * and one merged value per distinct key is retained in memory.</p>
      *
-     * <p>This method is equivalent to: {@code groupBy(Fnn.identity(), Fnn.identity(), mergeFunction, Suppliers.ofLinkedHashMap()).map(Fnn.value())},
-     * except that the grouping key is normalized the way {@link #distinct()} normalizes it, so array elements are
-     * compared by content rather than by identity.</p>
+     * <p>Elements are grouped using the same equality as {@link #distinct()}. For arrays, the merge function
+     * is called only when the same array instance appears again.</p>
      *
      * <p>A {@code null} result from {@code mergeFunction} removes the element's group, as
      * {@link Map#merge(Object, Object, BiFunction)} does; a later duplicate of that element then starts a new group,
@@ -6744,9 +6741,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Returns a sequence consisting of the distinct elements of this sequence,
      * where distinct elements are determined by the provided key extractor function.
      * Elements with the same key (as determined by the key extractor) are considered duplicates.
-     * Keys are compared the way {@link #distinct()} compares elements: by {@code equals}/{@code hashCode}, except that
-     * an array key is compared by <i>content</i> rather than by identity, and a {@code null} key counts as a value of
-     * its own.
+     * Keys are compared using their {@code equals} and {@code hashCode} methods. Arrays use reference identity.
+     * The first element with a {@code null} key is retained.
      * This is an intermediate operation that does not consume the sequence.
      *
      * <p>The order of elements is preserved, with the first occurrence of each distinct key retained.</p>
@@ -6885,9 +6881,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p>This is an intermediate operation that triggers terminal evaluation. The upstream is traversed in full
      * and one merged value per distinct key is retained in memory.</p>
      *
-     * <p>This method is equivalent to: {@code groupBy(keyMapper, Fnn.identity(), mergeFunction, Suppliers.ofLinkedHashMap()).map(Fnn.value())},
-     * except that the grouping key is normalized the way {@link #distinct()} normalizes it, so an array key is
-     * compared by content rather than by identity.</p>
+     * <p>Keys use the same equality as {@link #distinctBy(Throwables.Function)}. Elements whose extracted keys
+     * refer to the same array are grouped together. A {@code null} key also forms a group.</p>
      *
      * <p>A {@code null} result from {@code mergeFunction} removes the whole group, as
      * {@link Map#merge(Object, Object, BiFunction)} does; a later element with the same key then starts a new group,
@@ -6934,8 +6929,6 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final Supplier<? extends Map<Object, T>> supplier = Suppliers.ofLinkedHashMap();
 
-        // hashKey(..) - the same normalization distinct()/distinctBy(keyMapper) apply - so an array key compares by
-        // content here too and the merge overloads cannot disagree with them about what a duplicate is.
         final Throwables.Function<? super T, ?, ? extends E> normalizedKeyMapper = t -> hashKey(keyMapper.apply(t));
 
         //noinspection resource
@@ -9948,7 +9941,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // One occurrence of 'a' (min of 2 in seq and 1 in set)
      * }</pre>
      *
-     * <p>Array elements are compared by identity, not by content as {@link #distinct()} does.</p>
+     * <p>Array elements match by reference identity.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; the frequency table for the specified collection is built eagerly by this call, the upstream is then consumed lazily and never buffered.
      *
@@ -10048,7 +10041,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // No elements remain because list2 has at least as many occurrences of each value as seq2
      * }</pre>
      *
-     * <p>Array elements are compared by identity, not by content as {@link #distinct()} does.</p>
+     * <p>Array elements match by reference identity.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; the frequency table for the specified collection is built eagerly by this call, the upstream is then consumed lazily and never buffered.
      *
@@ -10152,7 +10145,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // - 4 appears only in list, so it remains
      * }</pre>
      *
-     * <p>Array elements are compared by identity, not by content as {@link #distinct()} does.</p>
+     * <p>Array elements match by reference identity.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; the frequency table for the specified collection is built eagerly by this call, the upstream is then consumed lazily and never buffered.
      *
@@ -20153,9 +20146,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p>This is a <b>short-circuiting terminal operation</b>.</p>
      *
-     * <p>Elements are compared exactly the way {@link #distinct()} compares them: by {@code equals}/{@code hashCode},
-     * except that array elements are compared by <i>content</i> rather than by identity, and {@code null} counts as a
-     * value of its own. So this method answers "would {@code distinct()} drop anything?".</p>
+     * <p>Elements are compared using the same equality as {@link #distinct()}. A repeated array reference
+     * or a second {@code null} counts as a duplicate.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20166,7 +20158,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * boolean hasDups2 = seq2.containsDuplicates();   // returns false
      *
      * Seq<int[], Exception> seq3 = Seq.of(new int[] { 1 }, new int[] { 1 });
-     * boolean hasDups3 = seq3.containsDuplicates();   // returns true (arrays compare by content)
+     * boolean hasDups3 = seq3.containsDuplicates();   // returns false (two different array instances)
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation, short-circuiting on the first duplicate;
@@ -20182,8 +20174,6 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         assertNotClosed();
 
         try {
-            // hashKey(..) - the same normalization distinct()/distinctBy(..) use - so array elements compare by
-            // content instead of by identity and the two operations cannot disagree about what a duplicate is.
             final Set<Object> set = N.newHashSet();
 
             while (elements.hasNext()) {
@@ -26125,7 +26115,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     }
 
     private static Object hashKey(final Object obj) {
-        return obj == null ? NONE : (obj.getClass().isArray() ? Wrapper.of(obj) : obj);
+        return N.hashKey(obj);
     }
 
     /**

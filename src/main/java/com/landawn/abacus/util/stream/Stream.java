@@ -5758,8 +5758,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Returns a stream consisting of the distinct elements of this stream,
      * where duplicates are merged using the provided merge function.
-     * Duplicates are decided the way {@link #distinct()} decides them: by {@code equals}/{@code hashCode}, except that
-     * array elements are compared by deep contents.
+     * Duplicates are decided by {@code equals} and {@code hashCode}, as in {@link #distinct()}. Array elements compare by identity.
      * This is an intermediate operation that removes duplicates by merging them.
      *
      * <p>This operation may need to process the entire input before producing a result.
@@ -5811,7 +5810,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation streams elements through lazily, retaining only the seen keys.
      * It can be parallelized if the stream supports parallel processing.
      * Sequentially, the first element for each key is retained. In parallel, any occurrence may win.
-     * Array keys are compared by deep contents; other keys use ordinary equality.
+     * Keys use ordinary equality, so array keys compare by identity. All {@code null} keys form one group
+     * in both sequential and parallel streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5837,8 +5837,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Returns a stream consisting of the distinct elements of this stream,
      * where the distinctness is determined by the value mapped from the given key mapper function.
      * Duplicates are merged using the provided merge function.
-     * Keys are compared the way {@link #distinctBy(Function)} compares them: array keys by deep contents, other keys
-     * by ordinary equality.
+     * Keys use ordinary equality, as in {@link #distinctBy(Function)}. Array keys compare by identity.
      * This is an intermediate operation that removes elements with duplicate keys by merging them.
      *
      * <p>This operation may need to process the entire input before producing a result.
@@ -5881,13 +5880,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         checkArgNotNull(keyMapper, cs.keyMapper);
         checkArgNotNull(mergeFunction, cs.mergeFunction);
 
-        // deep review 2026-11-30 (round 2): hashKey(..) is the normalization that distinct(), distinctBy(keyMapper) and
-        // Seq.distinctBy(keyMapper, mergeFunction) apply, so an array key compares by content here too and the merge
-        // overloads cannot disagree with them about what a duplicate is (they used identity for arrays).
         final Function<? super T, ?> normalizedKeyMapper = t -> hashKey(keyMapper.apply(t));
 
-        // No ConcurrentHashMap for a parallel stream: the parallel toMap merges per-worker maps, and a ConcurrentHashMap
-        // would reject null keys. The sequential LinkedHashMap keeps the first-occurrence order of the groups.
+        // The parallel operation merges per-worker maps. The sequential LinkedHashMap keeps groups in first-occurrence order.
         if (isParallel()) {
             final Supplier<? extends Map<Object, T>> supplier = Suppliers.ofMap();
 
@@ -10193,9 +10188,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Checks if the stream contains duplicate elements.
      * This is a terminal operation and can only be processed sequentially.
      *
-     * <p>Elements are compared as {@link #distinct()} compares them: by {@code equals}, except that arrays are compared
-     * by content ({@code new int[] {1}} and another {@code new int[] {1}} are duplicates); {@code null}s are equal to
-     * each other.
+     * <p>Elements use ordinary equality, as in {@link #distinct()}. Two array elements are duplicates when they refer
+     * to the same instance. Two {@code null} elements are duplicates.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

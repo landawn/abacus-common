@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
@@ -787,15 +788,41 @@ public class IOUtilMissingZipSourceTest extends TestBase {
     // cycle 3, C-031: a failed parallel forEachLine releases every file it opened
     // ------------------------------------------------------------------------------------------------
 
-    private static long openFileDescriptors() {
-        final File fd = new File("/proc/self/fd");
-        final String[] entries = fd.isDirectory() ? fd.list() : null;
+    private static boolean hasOpenFileIn(final Path directory) throws IOException {
+        final Path descriptors = Path.of("/proc/self/fd");
+        if (IOUtil.IS_OS_LINUX && Files.isDirectory(descriptors)) {
+            try (var entries = Files.newDirectoryStream(descriptors)) {
+                for (final Path entry : entries) {
+                    try {
+                        // Linux keeps the path (with a " (deleted)" suffix) visible until the descriptor closes.
+                        if (Files.readSymbolicLink(entry).startsWith(directory)) {
+                            return true;
+                        }
+                    } catch (final NoSuchFileException ignored) {
+                        // The descriptor closed between enumeration and readlink.
+                    }
+                }
+            }
+        }
+        return false;
+    }
 
-        return entries == null ? -1 : entries.length;
+    private static void assertFilesReleasedAfterStop(final File dir, final String message) throws IOException, InterruptedException {
+        final Path directory = dir.toPath().toRealPath();
+        final long start = System.nanoTime();
+        // A worker already opening a file closes it when open returns. On Windows its handle can briefly
+        // prevent deletion. On Linux deletion succeeds even with an open handle, so check these files' descriptors too.
+        do {
+            if (IOUtil.deleteFilesFromDirectory(dir) && !hasOpenFileIn(directory)) {
+                return;
+            }
+            Thread.sleep(10);
+        } while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5));
+        fail(message);
     }
 
     @Test
-    public void testFailedParallelForEachLineReleasesEveryFile() throws IOException {
+    public void testFailedParallelForEachLineReleasesEveryFile() throws IOException, InterruptedException {
         final File dir = new File(tempDir, "par");
         assertTrue(dir.mkdir());
 
@@ -804,8 +831,6 @@ public class IOUtilMissingZipSourceTest extends TestBase {
                 IOUtil.write("l1\nl2\nl3\n", new File(dir, "f" + i + ".txt"));
             }
 
-            final long fdsBefore = openFileDescriptors();
-
             assertThrows(IllegalStateException.class,
                     () -> IOUtil.forEachLine(dir, IOUtil.LineIterationOptions.builder().readThreads(4).processThreads(4).build(), line -> {
                         if (line.equals("l2")) {
@@ -813,22 +838,7 @@ public class IOUtilMissingZipSourceTest extends TestBase {
                         }
                     }));
 
-            // Windows refuses to delete a file that is still open, which is the check that found this;
-            // on Linux the deletion succeeds regardless, so the descriptor table is compared instead.
-            if (fdsBefore >= 0) {
-                for (int wait = 0; wait < 20 && openFileDescriptors() > fdsBefore; wait++) {
-                    Thread.onSpinWait();
-                    try {
-                        Thread.sleep(50);
-                    } catch (final InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
-                }
-
-                assertTrue(openFileDescriptors() <= fdsBefore, "round " + round + ": file descriptors leaked by the reader threads");
-            }
-
-            assertTrue(IOUtil.deleteFilesFromDirectory(dir), "round " + round + ": a reader thread still holds a file open");
+            assertFilesReleasedAfterStop(dir, "round " + round + ": a reader thread still holds a file open after failure");
         }
 
         // an early stop through count takes the same close-while-reading path
@@ -840,7 +850,7 @@ public class IOUtilMissingZipSourceTest extends TestBase {
             final List<String> few = java.util.Collections.synchronizedList(new ArrayList<>());
             IOUtil.forEachLine(dir, IOUtil.LineIterationOptions.builder().count(5).readThreads(4).processThreads(4).build(), few::add);
             assertEquals(5, few.size());
-            assertTrue(IOUtil.deleteFilesFromDirectory(dir), "round " + round + ": a reader thread still holds a file open after an early stop");
+            assertFilesReleasedAfterStop(dir, "round " + round + ": a reader thread still holds a file open after an early stop");
         }
 
         // and the successful parallel path still delivers every line

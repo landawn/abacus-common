@@ -20,6 +20,27 @@ import testfixtures.entity.extendDirty.basic.Account;
 public class NDistinctTest extends NTestSupport {
 
     @Test
+    public void distinctPreservesSeparateArrayReferencesAndOneNull() {
+        final Object first = new int[] { 1 };
+        final Object second = new int[] { 1 };
+        final Object[] values = { "outside", first, null, second, first, null, "outside" };
+        final List<Object> expected = Arrays.asList(first, null, second);
+        final List<Object> selected = Arrays.asList(values).subList(1, 6);
+
+        assertEquals(expected, N.distinct(values, 1, 6));
+        assertEquals(expected, N.distinct(Arrays.asList(values), 1, 6));
+        assertEquals(expected, N.distinct(new LinkedList<>(Arrays.asList(values)), 1, 6));
+        assertEquals(expected, N.distinct(selected));
+        assertEquals(expected, N.distinct(selected.iterator()));
+
+        final Integer[] rows = { 0, 1, 2, 3, 4 };
+        final Function<Integer, Object> key = selected::get;
+        assertEquals(List.of(0, 1, 2), N.distinctBy(rows, key));
+        assertEquals(List.of(0, 1, 2), N.distinctBy(Arrays.asList(rows), key));
+        assertEquals(List.of(0, 1, 2), N.distinctBy(Arrays.asList(rows).iterator(), key));
+    }
+
+    @Test
     public void testDistinctBySupplierControlsResultOrder() {
         String[] values = { "a", "z", "another" };
         java.util.function.IntFunction<java.util.TreeSet<String>> supplier = size -> new java.util.TreeSet<>(java.util.Comparator.reverseOrder());

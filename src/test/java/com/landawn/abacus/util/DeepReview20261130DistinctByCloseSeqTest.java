@@ -119,9 +119,9 @@ public class DeepReview20261130DistinctByCloseSeqTest extends TestBase {
             }
         }
 
-        // array keys compare by content, as before
+        final int[] sharedKey = { 1 };
         assertEquals(Arrays.asList("a", "c"),
-                Seq.<String, RuntimeException> of("a", "b", "c").distinctBy(s -> s.equals("c") ? new int[] { 2 } : new int[] { 1 }).toList());
+                Seq.<String, RuntimeException> of("a", "b", "c").distinctBy(s -> s.equals("c") ? new int[] { 1 } : sharedKey).toList());
     }
 
     @Test

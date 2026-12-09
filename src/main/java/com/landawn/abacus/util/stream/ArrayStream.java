@@ -3673,9 +3673,7 @@ class ArrayStream<T> extends AbstractStream<T> {
      * Returns a stream consisting of the distinct elements of this stream, preserving encounter order.
      * Equality and hashing, rather than ordering equivalence, determine whether elements are duplicates.
      * This remains true for naturally sorted streams because a type's natural ordering is not required
-     * to be consistent with {@link Object#equals(Object)}. Array elements are an exception to plain
-     * {@code equals}: two arrays are duplicates when their contents are equal (as by
-     * {@link N#deepEquals(Object, Object)}), not only when they are the same instance.
+     * to be consistent with {@link Object#equals(Object)}. Two array elements are duplicates when they refer to the same instance.
      *
      * <p>This is a stateful intermediate operation that maintains a set of previously seen elements.
      *

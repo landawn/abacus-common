@@ -515,16 +515,20 @@ public class NReview20260924Test extends com.landawn.abacus.TestBase {
         assertTrue(N.removeDuplicates(notSorted, true));
         assertEquals(Arrays.asList(1, 2, 1), notSorted);
 
-        // null runs and deep array equality
+        // Adjacent and hash-based comparisons both use the actual array references.
         final List<Object> nulls = new ArrayList<>(Arrays.asList(null, null, 1, 1));
         assertTrue(N.removeDuplicates(nulls, true));
         assertEquals(Arrays.asList(null, 1), nulls);
         final List<Object> arrays = new ArrayList<>(Arrays.asList(new int[] { 1 }, new int[] { 1 }, new int[] { 2 }));
-        assertTrue(N.removeDuplicates(arrays, true));
-        assertEquals(2, arrays.size());
+        assertFalse(N.removeDuplicates(arrays, true));
+        assertEquals(3, arrays.size());
+        final int[] repeated = { 1 };
+        final List<Object> sameArrays = new ArrayList<>(Arrays.asList(repeated, repeated, new int[] { 2 }));
+        assertTrue(N.removeDuplicates(sameArrays, true));
+        assertEquals(2, sameArrays.size());
         final List<Object> arrays2 = new ArrayList<>(Arrays.asList(new int[] { 1 }, new int[] { 2 }, new int[] { 1 }));
-        assertTrue(N.removeDuplicates(arrays2, false));
-        assertEquals(2, arrays2.size());
+        assertFalse(N.removeDuplicates(arrays2, false));
+        assertEquals(3, arrays2.size());
 
         // two elements: equal and not equal
         final List<String> two = new ArrayList<>(Arrays.asList("\uD83D\uDE80", "\uD83D\uDE80"));
@@ -920,21 +924,23 @@ public class NReview20260924Test extends com.landawn.abacus.TestBase {
     }
 
     @Test
-    public void testC241_duplicateChecksNeverPassTheNullSentinelToUserEquals() {
+    public void testC241_duplicateChecksHandleNullAndWrappedArrayKeys() {
         final SloppyEquals s = new SloppyEquals();
         assertFalse(N.containsDuplicates(new Object[] { s, null }));
         assertFalse(N.containsDuplicates(new Object[] { null, s }, true));
         assertFalse(N.containsDuplicates(Arrays.asList(s, null)));
         assertTrue(N.containsDuplicates(new Object[] { null, null }));
 
-        // a Wrapper of an array and the raw array are different values
+        // The two-element scan compares the inputs directly. distinct uses hash keys and keeps the first value.
         final Object wrapped = Wrapper.of(new int[] { 1 });
         final Object raw = new int[] { 1 };
         assertFalse(N.containsDuplicates(new Object[] { wrapped, raw }));
-        assertEquals(2, N.distinct(new Object[] { wrapped, raw }).size());
-        // two raw arrays with equal content still are
-        assertTrue(N.containsDuplicates(new Object[] { new int[] { 1 }, new int[] { 1 } }));
-        assertEquals(1, N.distinct(new Object[] { new String[] { "\uD83D\uDE80" }, new String[] { "\uD83D\uDE80" } }).size());
+        assertEquals(List.of(wrapped, raw), N.distinct(new Object[] { wrapped, raw, wrapped }));
+        assertEquals(List.of(raw, wrapped), N.distinct(new Object[] { raw, wrapped, raw }));
+        // The short pairwise scan uses the same identity rule as distinct (r184: it compared array contents).
+        assertFalse(N.containsDuplicates(new Object[] { new int[] { 1 }, new int[] { 1 } }));
+        assertTrue(N.containsDuplicates(new Object[] { raw, raw }));
+        assertEquals(2, N.distinct(new Object[] { new String[] { "\uD83D\uDE80" }, new String[] { "\uD83D\uDE80" } }).size());
     }
 
     // ------------------------------------------------------------------ C-242

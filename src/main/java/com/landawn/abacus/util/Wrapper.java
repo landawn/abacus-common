@@ -78,6 +78,17 @@ public abstract class Wrapper<T> implements Immutable {
         this.value = value;
     }
 
+    @SuppressWarnings("unchecked")
+    static <T> Wrapper<T> forArray(final T value, final Class<?> cls) {
+        if (java.lang.reflect.Array.getLength(value) == 0) {
+            // ClassValue provides atomic per-component-type identity without retaining component classes
+            // (and their defining class loaders) solely because an empty array was wrapped once.
+            return (Wrapper<T>) ArrayWrapper.WRAPPER_POOL.get(cls.getComponentType());
+        }
+
+        return new ArrayWrapper<>(value);
+    }
+
     /**
      * Creates a new {@code Wrapper} instance for the given value using deep equality semantics
      * (via {@link N#deepHashCode(Object)} and {@link N#deepEquals(Object, Object)}).

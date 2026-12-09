@@ -966,8 +966,8 @@ public class SeqRegressionTest extends TestBase {
         assertEquals(CommonUtil.asList(1, 2, 3), assertDoesNotThrowChecked(() -> Seq.<Integer, Exception> empty().appendIfEmpty(1, 2, 3).toList()));
         assertEquals(CommonUtil.asList(4, 5), assertDoesNotThrowChecked(() -> Seq.of(4, 5).appendIfEmpty(1, 2, 3).toList()));
         assertEquals(CommonUtil.asList(1, 2), assertDoesNotThrowChecked(() -> Seq.of(1, 2).collect(Collectors.toList())));
-        assertEquals(1L, assertDoesNotThrowChecked(() -> Seq.of(new int[] { 1, 2 }, new int[] { 1, 2 }).distinct().count()));
-        assertTrue(assertDoesNotThrowChecked(() -> Seq.of(new int[] { 1, 2 }, new int[] { 1, 2 }).containsDuplicates()));
+        assertEquals(2L, assertDoesNotThrowChecked(() -> Seq.of(new int[] { 1, 2 }, new int[] { 1, 2 }).distinct().count()));
+        assertFalse(assertDoesNotThrowChecked(() -> Seq.of(new int[] { 1, 2 }, new int[] { 1, 2 }).containsDuplicates()));
         assertEquals(u.Nullable.of(8), assertDoesNotThrowChecked(() -> Seq.of(5, 3, 8, 1, 9).kthLargest(2, Comparator.<Integer> naturalOrder())));
     }
 
@@ -1030,24 +1030,17 @@ public class SeqRegressionTest extends TestBase {
         }
     }
 
-    // --- G12-001: distinct(mergeFunction)/distinctBy(keyMapper, mergeFunction) must decide duplicates the same way
-    // --- distinct()/distinctBy(keyMapper) do - array elements and array-valued keys by content, not by identity.
     @Test
-    public void testDistinctWithMergeFunction_comparesArrayElementsByContent() throws Exception {
+    public void testDistinctWithMergeFunction_comparesArrayKeysByIdentity() throws Exception {
         final int[] a1 = { 1, 2 };
         final int[] a2 = { 1, 2 };
 
-        assertEquals(1, Seq.of(a1, a2).distinct().count());
-        assertEquals(1, Seq.of(a1, a2).distinct((x, y) -> x).count());
-        assertEquals(1, Seq.of(a1, a2).distinctBy(Fnn.identity()).count());
-        assertEquals(1, Seq.of(a1, a2).distinctBy(Fnn.identity(), (x, y) -> x).count());
-        assertTrue(Seq.of(a1, a2).containsDuplicates());
+        assertEquals(List.of(a1, a2), Seq.of(a1, a2, a1).distinct((x, y) -> x).toList());
+        assertEquals(List.of(a1, a2), Seq.of(a1, a2, a1).distinctBy(Fnn.identity()).toList());
 
-        assertEquals(Arrays.asList("x"), Seq.of("x", "y").distinctBy(s -> new int[] { 1 }).toList());
-        assertEquals(Arrays.asList("x"), Seq.of("x", "y").distinctBy(s -> new int[] { 1 }, (p, q) -> p).toList());
-
-        // Distinct array contents still stay distinct.
-        assertEquals(2, Seq.of(new int[] { 1 }, new int[] { 2 }).distinct((x, y) -> x).count());
+        final String[] values = { "first", "other", "last" };
+        assertEquals(List.of("last", "other"), Seq.of(values).distinctBy(s -> s.equals("other") ? a2 : a1, (x, y) -> y).toList());
+        assertEquals(List.of("last", "other"), Seq.of(values).distinctBy(s -> s.equals("other") ? a2 : null, (x, y) -> y).toList());
 
         // Non-array elements and keys are unaffected.
         assertEquals(Arrays.asList(1, 2, 3), Seq.of(1, 1, 2, 2, 3).distinct((a, b) -> a).toList());

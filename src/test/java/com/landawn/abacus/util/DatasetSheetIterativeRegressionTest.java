@@ -164,9 +164,9 @@ public class DatasetSheetIterativeRegressionTest extends TestBase {
 
     private static Stream<Dataset> aggregate(final Dataset data, final int kind, final List<String> keys, final List<String> values,
             final java.util.concurrent.atomic.AtomicInteger callbacks) {
-        final java.util.function.Function<DisposableObjArray, Object[]> key = row -> {
+        final java.util.function.Function<DisposableObjArray, Wrapper<Object[]>> key = row -> {
             callbacks.incrementAndGet();
-            return row.copy();
+            return Wrapper.of(row.copy());
         };
         final java.util.function.Function<DisposableObjArray, Integer> mapper = row -> {
             callbacks.incrementAndGet();

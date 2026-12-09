@@ -14,6 +14,38 @@ import org.junit.jupiter.api.Test;
 public class NIntersectionTest extends NTestSupport {
 
     @Test
+    public void datasetSetOperationsCompareArrayKeysByKeyWidth() {
+        final Object leftArray = new Object[] { new int[] { 7 } };
+        final Object equalArray = new Object[] { new int[] { 7 } };
+        final Object shared = new int[] { 1 };
+        final Object unmatched = new int[] { 8 };
+        final List<String> columns = List.of("key", "region");
+        final Dataset left = Dataset.columns(columns, List.of(Arrays.asList(leftArray, shared, null, shared), List.of("r", "r", "r", "r")));
+        final Dataset right = Dataset.columns(columns, List.of(Arrays.asList(equalArray, null, shared, unmatched), List.of("r", "r", "r", "r")));
+
+        for (final List<String> keys : List.of(List.of("key"), columns)) {
+            final Dataset a = left.slice(keys);
+            final Dataset b = right.slice(keys);
+            final boolean compound = keys.size() == 2;
+            final List<Object> common = compound ? Arrays.asList(leftArray, shared, null) : Arrays.asList(shared, null);
+            final List<Object> surplus = compound ? List.of(shared) : List.of(leftArray, shared);
+            final List<Object> bothSurpluses = compound ? List.of(shared, unmatched) : List.of(leftArray, shared, equalArray, unmatched);
+
+            for (final Dataset result : List.of(N.intersection(a, b), N.intersection(a, b, true), N.intersection(a, b, keys),
+                    N.intersection(a, b, keys, true))) {
+                assertEquals(common, result.copyColumn("key"));
+            }
+            for (final Dataset result : List.of(N.difference(a, b), N.difference(a, b, true), N.difference(a, b, keys), N.difference(a, b, keys, true))) {
+                assertEquals(surplus, result.copyColumn("key"));
+            }
+            for (final Dataset result : List.of(N.symmetricDifference(a, b), N.symmetricDifference(a, b, true), N.symmetricDifference(a, b, keys),
+                    N.symmetricDifference(a, b, keys, true))) {
+                assertEquals(bothSurpluses, result.copyColumn("key"));
+            }
+        }
+    }
+
+    @Test
     public void testIntersection_arrays() {
         assertArrayEquals(new boolean[] { true, false, false },
                 N.intersection(new boolean[] { true, false, false, true }, new boolean[] { false, false, true }));

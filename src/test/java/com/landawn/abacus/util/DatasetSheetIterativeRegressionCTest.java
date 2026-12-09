@@ -473,14 +473,15 @@ public class DatasetSheetIterativeRegressionCTest extends TestBase {
     }
 
     @Test
-    void unionRetainsFirstRowsForDeepNullAndUnicodeKeysAcrossSchemas() {
-        final Dataset left = Dataset.rows(List.of("key", "left"),
-                new Object[][] { { new int[] { 1 }, "\uD83D\uDE00" }, { new int[] { 1 }, "duplicate" }, { null, "null key" } });
+    void unionRetainsFirstRowsForSharedArrayAndNullKeysAcrossSchemas() {
+        final int[] shared = { 1 };
+        final int[] rightOnly = { 2 };
+        final Dataset left = Dataset.rows(List.of("key", "left"), new Object[][] { { shared, "\uD83D\uDE00" }, { shared, "duplicate" }, { null, "null key" } });
         final Dataset right = Dataset.rows(List.of("key", "right"),
-                new Object[][] { { new int[] { 1 }, 10 }, { new int[] { 2 }, 20 }, { null, 30 }, { new int[] { 2 }, 40 } });
+                new Object[][] { { new int[] { 1 }, 10 }, { rightOnly, 20 }, { null, 30 }, { rightOnly, 40 } });
         final Dataset union = left.unionBy(right, List.of("key"));
         final Dataset expected = Dataset.rows(List.of("key", "left", "right"),
-                new Object[][] { { new int[] { 1 }, "\uD83D\uDE00", null }, { null, "null key", null }, { new int[] { 2 }, null, 20 } });
+                new Object[][] { { shared, "\uD83D\uDE00", null }, { null, "null key", null }, { new int[] { 1 }, null, 10 }, { rightOnly, null, 20 } });
         assertEquals(expected, union);
         assertEquals(3, left.size());
         assertEquals(4, right.size());
@@ -491,14 +492,15 @@ public class DatasetSheetIterativeRegressionCTest extends TestBase {
     }
 
     @Test
-    void distinctContractsUseDeepKeysAndRetainFirstEncounteredRows() {
+    void distinctRetainsDistinctSingleArrayKeysAndTheFirstNull() {
         final Dataset data = Dataset.rows(List.of("key", "id"), new Object[][] { { new Object[] { new int[] { 1 }, "\uD83D\uDE00", null }, 1 },
                 { new Object[] { new int[] { 1 }, "\uD83D\uDE00", null }, 2 }, { null, 3 }, { null, 4 } });
-        assertEquals(List.of(1, 3), data.distinctBy("key").getColumn("id"));
-        assertEquals(List.of(1, 3), data.distinctBy(List.of("key")).getColumn("id"));
-        assertEquals(List.of(1, 3), data.distinctBy("key", value -> value).getColumn("id"));
-        assertEquals(List.of(1, 3), data.distinctBy(List.of("key"), row -> row.get(0)).getColumn("id"));
-        assertEquals(2, data.copy(List.of("key")).distinct().size());
+        assertEquals(List.of(1, 2, 3), data.distinctBy("key").getColumn("id"));
+        assertEquals(List.of(1, 2, 3), data.distinctBy(List.of("key")).getColumn("id"));
+        assertEquals(List.of(1, 2, 3), data.distinctBy("key", value -> value).getColumn("id"));
+        assertEquals(List.of(1, 2, 3), data.distinctBy(List.of("key"), row -> row.get(0)).getColumn("id"));
+        assertEquals(3, data.copy(List.of("key")).distinct().size());
+        assertEquals(List.of(1, 3), data.distinctBy("key", value -> value == null ? null : Wrapper.of(value)).getColumn("id"));
         for (int mode = 0; mode < 4; mode++) {
             final Dataset copy = data.copy();
             switch (mode) {
@@ -507,7 +509,7 @@ public class DatasetSheetIterativeRegressionCTest extends TestBase {
                 case 2 -> copy.removeDuplicateRowsBy("key", value -> value);
                 default -> copy.removeDuplicateRowsBy(List.of("key"), row -> row.get(0));
             }
-            assertEquals(List.of(1, 3), copy.getColumn("id"));
+            assertEquals(List.of(1, 2, 3), copy.getColumn("id"));
         }
         assertEquals(4, data.size());
         assertEquals(0, data.copy(0, 0).distinctBy("key").size());

@@ -50,19 +50,41 @@ public class DatasetSheetReview20260922Test extends TestBase {
     // ---- C-021: a keyExtractor returning its reused argument ----------------------------------------------
 
     @Test
-    public void c021_distinctBy_jdkIdentityAndLambdaKeyByRowContent() {
+    public void c021_distinctBy_jdkIdentityAndLambdaKeyLikeFnIdentity() {
+        // r184 snapshotted such a key into a fresh array compared by identity, so every row was its own key.
         final List<String> keys = List.of("a", "b");
         final Function<DisposableObjArray, Object> lambda = r -> r;
 
         assertEquals(3, dupRows().distinctBy(keys, Fn.identity()).size());
         assertEquals(3, dupRows().distinctBy(keys, Function.identity()).size());
         assertEquals(3, dupRows().distinctBy(keys, lambda).size());
-        // the backing array returned through apply(..) is snapshotted too
+        // the backing array returned through apply(..) is keyed the same way
         assertEquals(3, dupRows().distinctBy(keys, r -> r.apply(arr -> arr)).size());
 
+        assertEquals(3, dupRows().distinctBy(keys, r -> Wrapper.of(r.copy())).size());
         final Dataset distinct = dupRows().distinctBy(keys, Function.identity());
         assertEquals(Arrays.asList(1, null, 3), distinct.getColumn("a"));
         assertEquals(Arrays.asList(10, 20, 40), distinct.getColumn("v"));
+    }
+
+    @Test
+    public void c021_jdkIdentityKeysArrayCellsExactlyLikeFnIdentity() {
+        // one selected column: the cell itself, so raw arrays match by identity; several: a tuple compared by content
+        final int[] shared = { 1 };
+        final Dataset ds = Dataset.rows(List.of("k", "t", "v"),
+                new Object[][] { { shared, "x", 1 }, { new int[] { 1 }, "x", 2 }, { shared, "x", 3 }, { null, "x", 4 }, { null, "x", 5 } });
+
+        for (final List<String> keys : List.of(List.of("k"), List.of("k", "t"))) {
+            final List<?> expected = ds.distinctBy(keys, Fn.identity()).getColumn("v");
+            assertEquals(keys.size() == 1 ? List.of(1, 2, 4) : List.of(1, 4), expected);
+            assertEquals(expected, ds.distinctBy(keys, Function.identity()).getColumn("v"), keys.toString());
+            assertEquals(expected, ds.distinctBy(keys, r -> r.apply(arr -> arr)).getColumn("v"), keys.toString());
+            assertEquals(ds.groupBy(keys, Fn.identity()).size(), ds.groupBy(keys, Function.identity()).size(), keys.toString());
+
+            final Dataset copy = ds.copy();
+            copy.removeDuplicateRowsBy(keys, Function.identity());
+            assertEquals(expected, copy.getColumn("v"), keys.toString());
+        }
     }
 
     @Test

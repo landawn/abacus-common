@@ -6080,8 +6080,6 @@ abstract class AbstractStream<T> extends Stream<T> {
             final Iterator<T> iter = iteratorEx();
 
             while (iter.hasNext()) {
-                // hashKey(..) - the normalization distinct() uses - so array elements compare by content, as in
-                // Seq.containsDuplicates and N.containsDuplicates.
                 if (!set.add(hashKey(iter.next()))) {
                     return true;
                 }

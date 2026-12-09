@@ -633,11 +633,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
     /**
      * Returns a stream consisting of the distinct elements of this stream.
      * This is an intermediate operation that removes duplicate elements based on
-     * their {@code equals} method implementation. Object-stream array elements are compared by
-     * deep content equality instead of array identity.
+     * their {@code equals} method implementation. For object streams, array elements compare by
+     * identity and repeated {@code null} elements count as duplicates.
      *
-     * <p>Non-array elements are compared for equality using their {@code equals} method. The first
-     * occurrence of an element is retained while subsequent duplicates are discarded.
+     * <p>The first occurrence of an element is retained while subsequent duplicates are discarded.
      * This operation may require storing elements encountered so far for determining duplicates,
      * making it a stateful operation.
      *
@@ -697,8 +696,8 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * collection must hold the stream's own wrapper type:
      * {@code ShortStream.of((short) 1, (short) 2).intersection(Arrays.asList(1, 2))} compares {@code Short} with {@code Integer}, and {@code LongStream.of(1, 2).intersection(List.of(1, 2))} compares
      * {@code Long} with {@code Integer} - they never match, so the result is empty. Pass a {@code Collection<Short>},
-     * {@code Collection<Long>}, etc. Array elements are compared by identity, not by content as {@link #distinct()}
-     * does. A {@code null} collection is treated as empty.
+     * {@code Collection<Long>}, etc. Array elements are compared by identity, as in {@link #distinct()}.
+     * A {@code null} collection is treated as empty.
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer this stream's elements, but copies the given collection into an internal multiset when this method is called (not on first traversal).
      *
@@ -741,8 +740,8 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * collection must hold the stream's own wrapper type:
      * {@code ShortStream.of((short) 1, (short) 2).difference(Arrays.asList(1, 2))} compares {@code Short} with {@code Integer}, and {@code LongStream.of(1, 2).difference(List.of(1, 2))} compares
      * {@code Long} with {@code Integer} - they never match, so every element is kept. Pass a {@code Collection<Short>},
-     * {@code Collection<Long>}, etc. Array elements are compared by identity, not by content as {@link #distinct()}
-     * does. A {@code null} collection is treated as empty.
+     * {@code Collection<Long>}, etc. Array elements are compared by identity, as in {@link #distinct()}.
+     * A {@code null} collection is treated as empty.
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer this stream's elements, but copies the given collection into an internal multiset when this method is called (not on first traversal).
      *
@@ -791,7 +790,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * // - 3: one occurrence in common, but collection has two instances, so one remains
      * }</pre>
      *
-     * <p>Array elements are compared by identity, not by content as {@link #distinct()} does. A {@code null}
+     * <p>Array elements are compared by identity, as in {@link #distinct()}. A {@code null}
      * collection is treated as empty.
      *
      * <p>For a primitive stream, a {@code null} element of {@code c} never matches a stream element (not even

@@ -23,7 +23,8 @@ import com.landawn.abacus.TestBase;
  *
  * <ul>
  *   <li>natural {@code sort} and natural {@code binarySearch} agree on where {@code null} sorts,</li>
- *   <li>{@code containsDuplicates} uses one equivalence regardless of input length or the {@code isSorted} flag,</li>
+ *   <li>{@code containsDuplicates} uses one equivalence (array elements by identity) regardless of input length or the
+ *       {@code isSorted} flag,</li>
  *   <li>the {@code runAsync}/{@code callAsync} completion iterators block for completions instead of polling, and
  *       still surface a failing command.</li>
  * </ul>
@@ -93,18 +94,30 @@ public class MultiClassRegressionDTest extends TestBase {
 
     @Test
     public void testContainsDuplicatesDoesNotDependOnLength() {
-        // Two distinct int[] instances with equal contents are duplicates of each other. That verdict must not
-        // change when unrelated elements make the input longer.
+        // r184 compared arrays by content in the 2/3-element scans but by identity in the hash scan, so the verdict
+        // for the same two arrays changed when unrelated elements made the input longer. One rule now: identity.
         final Object x = new int[] { 1 };
         final Object y = new int[] { 1 };
 
-        Assertions.assertTrue(N.containsDuplicates(new Object[] { x, y }));
-        Assertions.assertTrue(N.containsDuplicates(new Object[] { x, y, "a" }));
-        Assertions.assertTrue(N.containsDuplicates(new Object[] { x, y, "a", "b" }));
-        Assertions.assertTrue(N.containsDuplicates(new Object[] { x, y, "a", "b", "c" }));
+        Assertions.assertFalse(N.containsDuplicates(new Object[] { x, y }));
+        Assertions.assertFalse(N.containsDuplicates(new Object[] { x, y, "a" }));
+        Assertions.assertFalse(N.containsDuplicates(new Object[] { x, y, "a", "b" }));
+        Assertions.assertFalse(N.containsDuplicates(new Object[] { x, y, "a", "b", "c" }));
+        final Object[] padded = { "first", x, y, "a", "b", x };
+        Assertions.assertFalse(N.containsDuplicates(padded, 1, 3, false));
+        Assertions.assertFalse(N.containsDuplicates(padded, 1, 4, false));
+        Assertions.assertFalse(N.containsDuplicates(padded, 1, 5, false));
+        Assertions.assertTrue(N.containsDuplicates(padded, 1, 6, false));
 
-        Assertions.assertTrue(N.containsDuplicates(Arrays.asList(x, y)));
-        Assertions.assertTrue(N.containsDuplicates(Arrays.asList(x, y, "a", "b", "c")));
+        // the same array instance is a duplicate at every length
+        Assertions.assertTrue(N.containsDuplicates(new Object[] { x, x }));
+        Assertions.assertTrue(N.containsDuplicates(new Object[] { x, y, x }));
+        Assertions.assertTrue(N.containsDuplicates(new Object[] { x, y, "a", x }));
+
+        Assertions.assertFalse(N.containsDuplicates(Arrays.asList(x, y)));
+        Assertions.assertFalse(N.containsDuplicates(Arrays.asList(x, y, "a", "b", "c")));
+        Assertions.assertTrue(N.containsDuplicates(Arrays.asList(x, x)));
+        Assertions.assertTrue(N.containsDuplicates(Arrays.asList(x, y, "a", x)));
     }
 
     @Test
@@ -113,19 +126,61 @@ public class MultiClassRegressionDTest extends TestBase {
         final Object y = new int[] { 1 };
 
         for (final int extra : new int[] { 0, 1, 2, 3 }) {
-            final List<Object> elements = new ArrayList<>();
-            elements.add(x);
-            elements.add(y);
+            final List<Object> distinctArrays = new ArrayList<>();
+            distinctArrays.add(x);
+            distinctArrays.add(y);
+            final List<Object> sameArray = new ArrayList<>();
+            sameArray.add(x);
+            sameArray.add(x);
 
             for (int i = 0; i < extra; i++) {
-                elements.add("filler" + i);
+                distinctArrays.add("filler" + i);
+                sameArray.add("filler" + i);
             }
 
-            final Object[] a = elements.toArray();
+            final Object[] a = distinctArrays.toArray();
+            final Object[] b = sameArray.toArray();
 
-            Assertions.assertEquals(N.containsDuplicates(a, false), N.containsDuplicates(a, true), "array, extra=" + extra);
-            Assertions.assertEquals(N.containsDuplicates(elements, false), N.containsDuplicates(elements, true), "collection, extra=" + extra);
+            Assertions.assertFalse(N.containsDuplicates(a, false), "array, extra=" + extra);
+            Assertions.assertFalse(N.containsDuplicates(a, true), "sorted array, extra=" + extra);
+            Assertions.assertFalse(N.containsDuplicates(distinctArrays, false), "collection, extra=" + extra);
+            Assertions.assertFalse(N.containsDuplicates(distinctArrays, true), "sorted collection, extra=" + extra);
+
+            Assertions.assertTrue(N.containsDuplicates(b, false), "array, extra=" + extra);
+            Assertions.assertTrue(N.containsDuplicates(b, true), "sorted array, extra=" + extra);
+            Assertions.assertTrue(N.containsDuplicates(sameArray, false), "collection, extra=" + extra);
+            Assertions.assertTrue(N.containsDuplicates(sameArray, true), "sorted collection, extra=" + extra);
         }
+    }
+
+    @Test
+    public void testDuplicateFamilyAgreesOnArrayElements() {
+        // containsDuplicates, removeDuplicates and distinct must agree on what a duplicate is, for every
+        // input length and container type (r184: two equal arrays were duplicates only in the short scans).
+        final Object x = new int[] { 1 };
+        final Object y = new int[] { 1 };
+
+        for (final boolean isSorted : new boolean[] { false, true }) {
+            Assertions.assertEquals(2, N.removeDuplicates(new Object[] { x, y }, isSorted).length);
+            Assertions.assertEquals(3, N.removeDuplicates(new Object[] { x, y, "a" }, isSorted).length);
+            Assertions.assertEquals(1, N.removeDuplicates(new Object[] { x, x }, isSorted).length);
+
+            final List<Object> pair = new ArrayList<>(Arrays.asList(x, y));
+            Assertions.assertFalse(N.removeDuplicates(pair, isSorted));
+            Assertions.assertEquals(2, pair.size());
+
+            final java.util.Deque<Object> deque = new java.util.ArrayDeque<>(Arrays.asList(x, y));
+            Assertions.assertFalse(N.removeDuplicates(deque, isSorted));
+            Assertions.assertEquals(2, deque.size());
+
+            final List<Object> same = new ArrayList<>(Arrays.asList(x, x));
+            Assertions.assertTrue(N.removeDuplicates(same, isSorted));
+            Assertions.assertEquals(1, same.size());
+            Assertions.assertSame(x, same.get(0));
+        }
+
+        Assertions.assertEquals(2, N.distinct(new Object[] { x, y }).size());
+        Assertions.assertEquals(1, N.distinct(new Object[] { x, x }).size());
     }
 
     @Test

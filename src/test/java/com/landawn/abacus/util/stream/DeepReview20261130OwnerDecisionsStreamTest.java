@@ -537,8 +537,8 @@ public class DeepReview20261130OwnerDecisionsStreamTest extends TestBase {
             }
         }
 
-        // array keys compare by content, as before
-        assertEquals(Arrays.asList("a", "c"),
+        // Each mapper invocation creates a distinct array.
+        assertEquals(Arrays.asList("a", "b", "c"),
                 Stream.of(Arrays.asList("a", "b", "c").iterator()).distinctBy(s -> s.equals("c") ? new int[] { 2 } : new int[] { 1 }).toList());
         // EntryStream's distinctBy forms build on it
         assertEquals(Arrays.asList("a", "b"), EntryStream.of("a", 1, "b", 2, "a", 3).distinctByKey().keys().toList());

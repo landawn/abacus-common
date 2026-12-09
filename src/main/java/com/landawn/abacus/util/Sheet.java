@@ -8580,7 +8580,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * <p>
      * <b>Note:</b> cell comparison is <i>shallow</i> - plain {@code equals}, so a cell holding an array is
      * compared by identity. This deliberately differs from {@link Dataset}'s {@code equals}, which compares cells
-     * <i>deeply</i> so that it agrees with {@code distinct()} and the set operations. Two Sheets whose
+     * <i>deeply</i>. Two Sheets whose
      * corresponding cells hold distinct but equal-by-content arrays are therefore <i>not</i> equal here, even
      * though the {@link #toDataset() Datasets} converted from them are. {@link #containsValue(Object)} and
      * {@link #containsValueAt(Object, Object, Object)} use the same shallow rule as this method.

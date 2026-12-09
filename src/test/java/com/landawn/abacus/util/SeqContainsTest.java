@@ -73,28 +73,26 @@ public class SeqContainsTest extends SeqTestSupport {
         final int[] a1 = { 1, 2 };
         final int[] a2 = { 1, 2 };
 
-        assertEquals(1, Seq.of(a1, a2).distinct().count());
-        assertTrue(Seq.of(a1, a2).containsDuplicates());
-        assertEquals(2, Seq.of(new int[] { 1 }, new int[] { 2 }).distinct().count());
-        assertFalse(Seq.of(new int[] { 1 }, new int[] { 2 }).containsDuplicates());
-        assertTrue(Seq.of(new String[] { "x" }, new String[] { "x" }).containsDuplicates());
+        assertFalse(Seq.of(a1, a2).containsDuplicates());
+        assertTrue(Seq.of(a1, a2, a1).containsDuplicates());
+        final String[] strings = { "x" };
+        assertFalse(Seq.of(strings, strings.clone()).containsDuplicates());
+        assertTrue(Seq.of(strings, strings).containsDuplicates());
     }
 
-    // --- G12-005 (doc): distinct()/containsDuplicates() normalize an array element to content equality;
-    // --- containsAll/containsAny use the elements' own equals/hashCode, i.e. identity for arrays. The two rules
-    // --- really do differ, so distinct()'s javadoc must not claim they are shared.
     @Test
-    public void testDistinctComparesArraysByContentButContainsAllDoesNot() throws Exception {
+    public void testDistinctAndMembershipCompareArraysByIdentity() throws Exception {
         final int[] a1 = { 1, 2 };
         final int[] a2 = { 1, 2 };
         final List<int[]> single = Arrays.asList(a1);
 
-        assertEquals(1, Seq.of(a1, a2).distinct().count());
-        assertTrue(Seq.of(a1, a2).containsDuplicates());
+        assertEquals(List.of(a1, a2), Seq.of(a1, a2, a1).distinct().toList());
 
         assertFalse(Seq.of(single).containsAll(Arrays.asList(a2)));
         assertFalse(Seq.of(single).containsAny(Arrays.asList(a2)));
         assertTrue(Seq.of(single).containsAll(Arrays.asList(a1)));
+        assertTrue(Seq.of(single).containsNone(Arrays.asList(a2)));
+        assertFalse(Seq.of(single).containsNone(Arrays.asList(a1)));
 
         // null counts as a value of its own rather than raising.
         assertEquals(Arrays.asList("a", null, "b"), Seq.of("a", null, "b", null).distinct().toList());

@@ -57,7 +57,6 @@ import com.landawn.abacus.util.MutableBoolean;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.RateLimiter;
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.Wrapper;
 import com.landawn.abacus.util.stream.BaseStream.ParallelSettings;
 import com.landawn.abacus.util.stream.BaseStream.SplitStrategy;
 import com.landawn.abacus.util.stream.StreamBase.LocalArrayDeque;
@@ -2645,38 +2644,23 @@ public class StreamBaseTest extends TestBase {
 
     @Test
     public void testHashKey() {
-        Assertions.assertEquals(StreamBase.NONE, StreamBase.hashKey(null));
-
         String str = "test";
-        Assertions.assertEquals(str, StreamBase.hashKey(str));
+        Assertions.assertSame(str, StreamBase.hashKey(str));
 
         Integer num = 42;
-        Assertions.assertEquals(num, StreamBase.hashKey(num));
+        Assertions.assertSame(num, StreamBase.hashKey(num));
 
         int[] arr = { 1, 2, 3 };
-        Object hashKey = StreamBase.hashKey(arr);
-        Assertions.assertTrue(hashKey instanceof Wrapper);
-
-        Object hashKey2 = StreamBase.hashKey(arr);
-        Assertions.assertEquals(hashKey, hashKey2);
-
-        int[] arr2 = { 1, 2, 3 };
-        Object hashKey3 = StreamBase.hashKey(arr2);
-        Assertions.assertEquals(hashKey, hashKey3);
+        Assertions.assertSame(arr, StreamBase.hashKey(arr));
+        final Integer[] boxed = { 1, 2, 3 };
+        Assertions.assertSame(boxed, StreamBase.hashKey(boxed));
     }
 
     @Test
     public void testHashKey_NullValue() {
-        // hashKey is a static method that wraps arrays
-        Integer[] arr = { 1, 2, 3 };
-        Object key1 = StreamBase.hashKey(arr);
-        Assertions.assertNotNull(key1);
-        // hashKey for non-array non-null just returns the value
-        Object key2 = StreamBase.hashKey("hello");
-        Assertions.assertEquals("hello", key2);
-        // hashKey for null returns NONE sentinel
-        Object key3 = StreamBase.hashKey(null);
-        Assertions.assertNotNull(key3);
+        final Object nullKey = StreamBase.hashKey(null);
+        Assertions.assertNotNull(nullKey);
+        Assertions.assertSame(nullKey, StreamBase.hashKey(null));
     }
 
     @Test

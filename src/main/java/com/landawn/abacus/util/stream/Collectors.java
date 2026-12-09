@@ -3937,8 +3937,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p>This collector maintains the first occurrence of each distinct key. Elements
      * are considered distinct if their extracted keys are equal according to
      * {@code Object.equals()}. For ordered streams, the first element with each distinct
-     * key is preserved. Array keys therefore use identity equality, unlike the deep array
-     * equality of abacus {@link Stream#distinctBy(Function)}.</p>
+     * key is preserved. Array keys compare by identity, as in
+     * {@link Stream#distinctBy(Function)}.</p>
      *
      * <p>This operation is equivalent to mapping elements to their keys, deduplicating,
      * then collecting the corresponding elements to a list, but is implemented as a
@@ -3994,8 +3994,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p>This collector maintains the first occurrence of each distinct key. Elements
      * are added to the supplied collection type. The collector uses a {@code LinkedHashMap}
      * internally to maintain insertion order while checking for duplicates, so keys are compared
-     * with {@code Object.equals()}: array keys use identity equality, unlike the deep array
-     * equality of abacus {@link Stream#distinctBy(Function)}.</p>
+     * with {@code Object.equals()}. Array keys compare by identity, as in {@link Stream#distinctBy(Function)}.</p>
      *
      * <p>For ordered streams, the first occurrence for each key is passed to the supplied
      * collection in encounter order. The final iteration order and any additional duplicate
@@ -4064,8 +4063,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * the actual elements.</p>
      *
      * <p>The mapped keys are accumulated into a set, whose size is returned as an {@code Integer}.
-     * Array keys use identity equality, unlike the deep array equality of abacus
-     * {@link Stream#distinct()}.</p>
+     * Array keys compare by identity, as in {@link Stream#distinctBy(Function)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

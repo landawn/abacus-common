@@ -427,13 +427,14 @@ public class DatasetSheetContractTest extends TestBase {
     }
 
     @Test
-    void pivotGroupsArraysDeeplyAndRetainsOriginalKeysForSheetLookup() {
+    void pivotGroupsPairsDeeplyAndUsesIdentityForRawAxisKeys() {
         final int[] row = { 1 };
+        final int[] secondRow = { 1 };
         final String[] x = { "x" };
         final Dataset data = Dataset.rows(List.of("r", "c", "v"),
-                new Object[][] { { row, x, 10 }, { new int[] { 1 }, new String[] { "y" }, 20 }, { new int[] { 1 }, new String[] { "x" }, 5 } });
+                new Object[][] { { row, x, 10 }, { secondRow, new String[] { "y" }, 20 }, { new int[] { 1 }, new String[] { "x" }, 5 } });
         final Sheet<int[], String[], Integer> result = data.pivot("r", "c", "v", java.util.stream.Collectors.summingInt(v -> (Integer) v));
-        assertEquals(1, result.rowCount());
+        assertEquals(2, result.rowCount());
         assertEquals(2, result.columnCount());
         assertSame(row, result.rowKeySet().iterator().next());
         assertSame(x, result.columnKeySet().iterator().next());
@@ -444,10 +445,11 @@ public class DatasetSheetContractTest extends TestBase {
         assertFalse(result.containsRow(new int[] { 1 }));
         assertFalse(result.containsColumn(new String[] { "y" }));
         assertThrows(IllegalArgumentException.class, () -> result.addRow(row, List.of(1, 2)));
-        final var equal = Sheet.rows(List.of(row), Arrays.asList(x, y), new Integer[][] { { 15, 20 } });
+        final var equal = Sheet.rows(List.of(row, secondRow), Arrays.asList(x, y), new Integer[][] { { 15, null }, { null, 20 } });
         assertEquals(equal, result);
-        assertEquals(Integer.valueOf(20), result.copy(List.of(row), Collections.singletonList(y)).getAt(0, 0));
-        assertEquals(Integer.valueOf(30), result.merge(equal, Integer::sum).get(row, x));
+        assertEquals(Integer.valueOf(20), result.copy(List.of(secondRow), Collections.singletonList(y)).getAt(0, 0));
+        assertEquals(Integer.valueOf(30),
+                result.merge(equal, (left, right) -> left == null ? right : right == null ? left : Integer.valueOf(left + right)).get(row, x));
         assertThrows(IllegalArgumentException.class, () -> new Sheet<>(Arrays.asList(row, row), List.of("x")));
         assertEquals(equal.hashCode(), result.hashCode());
         assertEquals(new java.util.HashSet<>(result.rowKeySet()).hashCode(), result.rowKeySet().hashCode());
@@ -661,6 +663,53 @@ public class DatasetSheetContractTest extends TestBase {
         assertTrue(empty.intersectAll(empty).isEmpty());
         assertTrue(empty.except(empty).isEmpty());
         assertTrue(empty.exceptAll(empty).isEmpty());
+    }
+
+    public static class ArrayIdBean {
+        private int[] id;
+        private String label;
+
+        public int[] getId() {
+            return id;
+        }
+
+        public void setId(int[] id) {
+            this.id = id;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(String label) {
+            this.label = label;
+        }
+    }
+
+    @Test
+    void mergedEntitiesUseArrayIdentityForSingleIdsAndDeepEqualityForCompositeIds() {
+        final int[] first = { 7 };
+        final int[] second = { 7 };
+        final Dataset data = Dataset.rows(List.of("id", "label"), new Object[][] { { first, "x" }, { second, "x" }, { first, "x" } });
+        final List<ArrayIdBean> single = data.toMergedEntities("id", ArrayIdBean.class);
+        assertEquals(2, single.size());
+        assertSame(first, single.get(0).getId());
+        assertSame(second, single.get(1).getId());
+        assertEquals(1, data.toMergedEntities(List.of("id", "label"), data.columnNames(), ArrayIdBean.class).size());
+    }
+
+    @Test
+    void setOperationsUseIdentityForOneArrayKeyAndMatchNulls() {
+        final int[] shared = { 1 };
+        final int[] leftOnly = { 1 };
+        final int[] rightOnly = { 1 };
+        final Dataset left = Dataset.rows(List.of("k"), new Object[][] { { shared }, { leftOnly }, { shared }, { null } });
+        final Dataset right = Dataset.rows(List.of("k"), new Object[][] { { shared }, { rightOnly }, { null } });
+        assertEquals(Arrays.asList(shared, shared, null), left.semiJoin(right).getColumn("k"));
+        assertEquals(Collections.singletonList(leftOnly), left.antiJoin(right).getColumn("k"));
+        assertEquals(Arrays.asList(shared, null), left.intersectAll(right).getColumn("k"));
+        assertEquals(Arrays.asList(leftOnly, shared), left.exceptAll(right).getColumn("k"));
+        assertEquals(Arrays.asList(shared, leftOnly, null, rightOnly), left.union(right).getColumn("k"));
     }
 
     @Test

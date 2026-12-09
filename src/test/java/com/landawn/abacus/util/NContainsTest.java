@@ -239,8 +239,11 @@ public class NContainsTest extends NTestSupport {
         final Set<int[]> arrays = new HashSet<>(List.of(first, second));
         assertFalse(N.containsDuplicates(arrays));
         assertFalse(N.containsDuplicates(arrays, true));
-        assertTrue(N.containsDuplicates(List.of(first, second)));
-        assertTrue(N.containsDuplicates(List.of(first, second), true));
+        assertFalse(N.containsDuplicates(List.of(first, second)));
+        assertTrue(N.containsDuplicates(List.of(first, first)));
+        // isSorted only restricts the scan to adjacent pairs; arrays still compare by identity
+        assertFalse(N.containsDuplicates(List.of(first, second), true));
+        assertTrue(N.containsDuplicates(List.of(first, first), true));
     }
 
     @Test

@@ -536,7 +536,7 @@ public class DatasetReviewFollowupTest extends TestBase {
                 case 0:
                     return null;
                 case 1:
-                    // A fresh array per cell: rows must still match by content (hashKey wraps arrays).
+                    // Each fresh array is a distinct single-column key.
                     return new int[] { value % 3 };
                 case 2:
                     // Long 1 and Integer 1 are different keys.
@@ -559,7 +559,7 @@ public class DatasetReviewFollowupTest extends TestBase {
         private boolean sameKey(final Dataset left, final int leftRow, final Dataset right, final int rightRow) {
             final Object leftKey = left.get(leftRow, 1);
             final Object rightKey = right.get(rightRow, 1);
-            return CommonUtil.deepEquals(leftKey, rightKey);
+            return java.util.Objects.equals(leftKey, rightKey);
         }
 
         private List<Object> rowValues(final Dataset ds, final int row) {
@@ -724,9 +724,11 @@ public class DatasetReviewFollowupTest extends TestBase {
             assertSingleKeyFullJoin(left, right);
 
             final Map<String, String> on = Collections.singletonMap("k", "k");
-            assertEquals(Arrays.asList(0, 0, 1, 2, 2, 3, 4, null, null, null, null), new ArrayList<>(left.fullJoin(right, on).getColumn("id")));
-            assertEquals(Arrays.asList(101, 105, 103, 101, 105, 106, null, 100, 102, 104, 107), new ArrayList<>(left.fullJoin(right, on).getColumn("rid")));
-            assertEquals(Arrays.asList(0, 1, 2, 3, 4, null, null), new ArrayList<>(left.fullJoin(right, on, "rr", List.class, ArrayList::new).getColumn("id")));
+            assertEquals(Arrays.asList(0, 0, 1, 2, 2, 3, 4, null, null, null, null, null), new ArrayList<>(left.fullJoin(right, on).getColumn("id")));
+            assertEquals(Arrays.asList(101, 105, null, 101, 105, 106, null, 100, 102, 103, 104, 107),
+                    new ArrayList<>(left.fullJoin(right, on).getColumn("rid")));
+            assertEquals(Arrays.asList(0, 1, 2, 3, 4, null, null, null),
+                    new ArrayList<>(left.fullJoin(right, on, "rr", List.class, ArrayList::new).getColumn("id")));
         }
 
         // G204-01: the multi-key branches with a key array reused for every left row: many distinct left keys (the reused
